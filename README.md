@@ -10,7 +10,9 @@ Unlock the map and press **Add photos**. Everything happens in your browser: it 
 
 The first time, the page asks for a GitHub key that can write to this repo. This is a [fine-grained personal access token](https://github.com/settings/personal-access-tokens/new) limited to this repository, with **Contents: Read and write**. The page stores it in `data/upload.bin`, encrypted with the passphrase, so anyone who can unlock the map can add photos. When the token expires, the page asks for a new one.
 
-On iPhone, tap **Options** at the top of the photo picker and turn on **Location**, or photos arrive with no place and are skipped.
+Videos work the same way. The browser shrinks each one to 1080p H.264 (about 34 MB a minute) before saving it, in encrypted pieces of up to 16 MB, so there's no length limit per video. GitHub Pages sites can be at most 1 GB, which leaves room for roughly half an hour of video in total alongside the photos. Shrinking needs a browser that can encode video (Safari or Chrome, recent versions), and iPhone HEVC video needs a device that can decode it (iPhones and Macs can).
+
+On iPhone, tap **Options** at the top of the photo picker and turn on **Location**, or photos and videos arrive with no place and are skipped.
 
 ## Adding photos with the script
 

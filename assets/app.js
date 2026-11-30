@@ -61,6 +61,7 @@ function parseTime(t) {
 const dayFmt = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
 const monthFmt = new Intl.DateTimeFormat('en-GB', { month: 'long', year: 'numeric' });
 const dayLabel = (p) => (p.t ? dayFmt.format(parseTime(p.t)) : 'Date unknown');
+const clock = (sec = 0) => `${Math.floor(sec / 60)}:${String(Math.round(sec % 60)).padStart(2, '0')}`;
 const plural = (n, one, many = `${one}s`) => `${n.toLocaleString('en')} ${n === 1 ? one : many}`;
 const unique = (list) => list.filter((v, i) => v && list.indexOf(v) === i);
 const placeKey = (p) => `${p.place}|${p.region}|${p.country}`;
@@ -234,7 +235,7 @@ function makeMarker(key, feature, leaves) {
   const { photo: where } = mainPlace(leaves);
   btn.setAttribute(
     'aria-label',
-    n > 1 ? `${plural(n, 'photo')} around ${where.place}` : `Photo from ${lead.place}, ${dayLabel(lead)}`,
+    n > 1 ? `${plural(n, 'photo')} around ${where.place}` : `${lead.kind === 'video' ? 'Video' : 'Photo'} from ${lead.place}, ${dayLabel(lead)}`,
   );
 
   for (let layer = Math.min(n, 3) - 1; layer >= 0; layer--) {
@@ -247,6 +248,7 @@ function makeMarker(key, feature, leaves) {
     img.draggable = false;
     print.append(img);
     setThumb(img, leaves[layer]);
+    if (layer === 0 && state.byId.get(leaves[0])?.kind === 'video') print.classList.add('is-video');
     if (layer === 0 && n > 1) {
       const count = document.createElement('span');
       count.className = 'count';
@@ -423,12 +425,19 @@ function openSheet(ids, trigger) {
       const b = document.createElement('button');
       b.type = 'button';
       b.className = 'tile';
-      b.setAttribute('aria-label', `Open photo from ${dayLabel(p)}`);
+      b.setAttribute('aria-label', `Open ${p.kind === 'video' ? 'video' : 'photo'} from ${dayLabel(p)}`);
       const img = document.createElement('img');
       img.alt = '';
       img.loading = 'lazy';
       b.append(img);
       setThumb(img, p.id);
+      if (p.kind === 'video') {
+        b.classList.add('is-video');
+        const len = document.createElement('span');
+        len.className = 'tile-length';
+        len.textContent = clock(p.dur);
+        b.append(len);
+      }
       b.addEventListener('click', () => openViewer(order, p.id, b));
       grid.append(b);
     }
@@ -478,7 +487,70 @@ function openViewer(ids, id, trigger) {
   requestAnimationFrame(() => $('#viewer-close').focus({ preventScroll: true }));
 }
 
+/* video playback: parts are fetched, decrypted and joined, then played */
+const clip = { id: null, url: null, job: 0 };
+
+function stopVideo() {
+  clip.job++;
+  const video = $('#viewer-video');
+  video.pause();
+  video.removeAttribute('src');
+  video.load();
+  video.hidden = true;
+  if (clip.url) URL.revokeObjectURL(clip.url);
+  clip.url = null;
+  clip.id = null;
+  $('#viewer-play').hidden = true;
+}
+
+async function playVideo(p) {
+  const job = ++clip.job;
+  const label = $('#viewer-play-label');
+  const button = $('#viewer-play');
+  button.disabled = true;
+  const total = (p.size || 1) + 28 * (p.parts || 1);
+  let loaded = 0;
+  try {
+    const pieces = [];
+    for (let i = 0; i < p.parts; i++) {
+      const res = await fetch(`data/p/${p.id}.v${i}`);
+      if (res.status === 404) throw new Error('not-yet');
+      if (!res.ok) throw new Error('network');
+      const reader = res.body.getReader();
+      const chunks = [];
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        loaded += value.length;
+        if (job === clip.job) label.textContent = `Loading ${Math.min(99, Math.round((loaded / total) * 100))}%`;
+      }
+      const sealed = new Uint8Array(await new Blob(chunks).arrayBuffer());
+      pieces.push(await vault.unseal(state.key, sealed));
+    }
+    if (job !== clip.job) return;
+    clip.url = URL.createObjectURL(new Blob(pieces, { type: 'video/mp4' }));
+    clip.id = p.id;
+    const video = $('#viewer-video');
+    video.src = clip.url;
+    video.hidden = false;
+    button.hidden = true;
+    video.play().catch(() => {});
+  } catch (err) {
+    if (job !== clip.job) return;
+    console.error(err);
+    label.textContent = err.message === 'not-yet' ? 'Still publishing, try again in a minute' : 'Couldn’t load, tap to try again';
+    button.disabled = false;
+  }
+}
+
+$('#viewer-play').addEventListener('click', () => {
+  const p = state.byId.get(viewer.ids[viewer.i]);
+  if (p?.kind === 'video') playVideo(p);
+});
+
 function closeViewer() {
+  stopVideo();
   const v = $('#viewer');
   if (!v.classList.contains('is-open')) return;
   v.classList.remove('is-open');
@@ -488,8 +560,14 @@ function closeViewer() {
 }
 
 function showPhoto() {
+  stopVideo();
   const id = viewer.ids[viewer.i];
   const p = state.byId.get(id);
+  if (p.kind === 'video') {
+    $('#viewer-play').hidden = false;
+    $('#viewer-play').disabled = false;
+    $('#viewer-play-label').textContent = clock(p.dur);
+  }
   const frame = $('#viewer-frame');
   frame.style.setProperty('--ar', `${p.w || 4} / ${p.h || 3}`);
   const ph = $('#viewer-ph');
@@ -503,7 +581,7 @@ function showPhoto() {
     full.onload = () => full.classList.add('is-in');
     full.src = url;
   });
-  full.alt = `Photo from ${fullPlace(p)}, ${dayLabel(p)}`;
+  full.alt = `${p.kind === 'video' ? 'Video' : 'Photo'} from ${fullPlace(p)}, ${dayLabel(p)}`;
   $('#viewer-date').textContent = dayLabel(p);
   $('#viewer-place').textContent = p.caption ? `${p.caption} — ${fullPlace(p)}` : fullPlace(p);
   $('#viewer-count').textContent = viewer.ids.length > 1 ? `${viewer.i + 1} of ${viewer.ids.length}` : '';
@@ -527,7 +605,7 @@ $('#viewer').addEventListener('click', (ev) => {
 });
 
 let swipe = null;
-$('#viewer-frame').addEventListener('pointerdown', (ev) => (swipe = { x: ev.clientX, y: ev.clientY }));
+$('#viewer-frame').addEventListener('pointerdown', (ev) => (swipe = ev.target.closest('video, .viewer-play') ? null : { x: ev.clientX, y: ev.clientY }));
 $('#viewer-frame').addEventListener('pointerup', (ev) => {
   if (!swipe) return;
   const dx = ev.clientX - swipe.x;
@@ -543,8 +621,8 @@ document.addEventListener('keydown', (ev) => {
     if (viewing) closeViewer();
     else if ($('#adder').classList.contains('is-open')) closeAdder();
     else closeSheet();
-  } else if (viewing && ev.key === 'ArrowRight') step(1);
-  else if (viewing && ev.key === 'ArrowLeft') step(-1);
+  } else if (viewing && ev.target.tagName !== 'VIDEO' && ev.key === 'ArrowRight') step(1);
+  else if (viewing && ev.target.tagName !== 'VIDEO' && ev.key === 'ArrowLeft') step(-1);
 });
 
 /* -------------------------------------------------------------- tools -- */
@@ -613,7 +691,7 @@ function closeAdder() {
 }
 
 const tip = () =>
-  el('p', { class: 'adder-tip' }, 'On iPhone, tap Options at the top of the photo picker and turn on Location. Without it, photos arrive with no place and can’t be added.');
+  el('p', { class: 'adder-tip' }, 'On iPhone, tap Options at the top of the photo picker and turn on Location. Without it, photos and videos arrive with no place and can’t be added.');
 
 function setupMessage(err) {
   if (err?.code === 'token') return 'GitHub didn’t accept that key. Copy it again and paste the whole thing.';
@@ -663,8 +741,8 @@ function setupView(message = '') {
 function readyView(note) {
   return el('div', {},
     note ? el('p', { class: 'adder-note' }, note) : null,
-    el('p', {}, 'Choose photos from your library. Each one goes where it was taken.'),
-    el('button', { type: 'button', class: 'button', onclick: pickPhotos }, 'Choose photos'),
+    el('p', {}, 'Choose photos and videos from your library. Each one goes where it was taken. Videos are shrunk to 1080p first.'),
+    el('button', { type: 'button', class: 'button', onclick: pickPhotos }, 'Choose photos and videos'),
     tip());
 }
 
@@ -674,7 +752,7 @@ function progressView() {
   const view = el('div', {},
     el('div', { class: 'progress', role: 'progressbar', 'aria-label': 'Adding photos' }, fill),
     status,
-    el('p', { class: 'adder-hint' }, 'Keep this page open until it finishes.'));
+    el('p', { class: 'adder-hint' }, 'Keep this page open and the screen on until it finishes.'));
   view.update = (text, ratio) => {
     status.textContent = text;
     fill.style.width = `${Math.round(Math.min(1, ratio) * 100)}%`;
@@ -694,11 +772,12 @@ function doneView(result, err) {
     names.length ? el('details', { class: 'adder-skipped' }, el('summary', {}, `${title} (${names.length})`), el('p', {}, names.join(', '))) : null;
   return el('div', {},
     err ? el('p', { class: 'adder-error' }, failureMessage(err)) : null,
-    n ? el('h3', { class: 'adder-result' }, `Added ${plural(n, 'photo')}`) : el('h3', { class: 'adder-result' }, 'No photos added'),
+    n ? el('h3', { class: 'adder-result' }, `Added ${n === 1 ? '1 item' : `${n} items`}`) : el('h3', { class: 'adder-result' }, 'Nothing added'),
     n ? el('p', {}, 'They’re on your map now. Everyone else sees them in a minute or two, once GitHub updates the site.') : null,
     skipped('No location, so not added', result.noLocation),
     skipped('Already on the map', result.duplicate),
     skipped('Couldn’t be opened', result.unreadable),
+    skipped('Videos this browser can’t shrink (try Safari or Chrome on a computer)', result.videoUnsupported || []),
     result.noLocation.length ? tip() : null,
     el('button', { type: 'button', class: 'button', onclick: pickPhotos }, 'Add more photos'));
 }
@@ -724,6 +803,10 @@ function absorb(added, manifest) {
 async function addFiles(files) {
   if (!files.length || adder.busy) return;
   adder.busy = true;
+  let wake = null;
+  try {
+    wake = await navigator.wakeLock?.request('screen'); // phones pause pages when the screen locks
+  } catch {}
   const panel = $('#adder');
   const view = progressView();
   openAdder(view);
@@ -738,18 +821,21 @@ async function addFiles(files) {
       key: state.key,
       repo: new up.Repo(adder.token, REPO),
       manifest: state.manifest,
-      onProgress: ({ step, done, total }) =>
-        step === 'prepare'
-          ? view.update(`Preparing ${done + 1} of ${total}`, (done / total) * 0.6)
-          : view.update(total ? `Saving ${Math.min(done, total)} of ${total}` : 'Saving', 0.6 + 0.4 * (total ? done / total : 1)),
+      onProgress: ({ step, done, total, ratio }) =>
+        step === 'video'
+          ? view.update(`Shrinking and saving video, ${Math.round(ratio * 100)}% (${done + 1} of ${total})`, ratio)
+          : step === 'prepare'
+            ? view.update(`Preparing ${done + 1} of ${total}`, (done / total) * 0.6)
+            : view.update(total ? `Saving ${Math.min(done, total)} of ${total}` : 'Saving', 0.6 + 0.4 * (total ? done / total : 1)),
       onSaved: ({ added, manifest }) => absorb(added, manifest),
     });
   } catch (err) {
     console.error(err);
     failure = err;
-    result = err.result || { added: [], noLocation: [], duplicate: [], unreadable: [] };
+    result = err.result || { added: [], noLocation: [], duplicate: [], unreadable: [], videoUnsupported: [] };
   }
   adder.busy = false;
+  wake?.release().catch(() => {});
   panel.classList.remove('is-busy');
   if (failure && (failure.code === 'token' || failure.code === 'denied')) {
     adder.token = null;

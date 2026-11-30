@@ -80,7 +80,7 @@
       <div id="adder-body" class="adder-body"></div>
     </div>
   </aside>
-  <input type="file" id="file-input" accept="image/*,.heic,.heif" multiple hidden>
+  <input type="file" id="file-input" accept="image/*,video/*,.heic,.heif,.mov,.mp4,.m4v" multiple hidden>
 
   <div id="viewer" class="viewer" role="dialog" aria-modal="true" aria-label="Photo" inert>
     <p id="viewer-count" class="viewer-count"></p>
@@ -93,6 +93,11 @@
           <div class="viewer-photo">
             <img id="viewer-ph" class="viewer-ph" alt="">
             <img id="viewer-img" class="viewer-img" alt="">
+            <video id="viewer-video" class="viewer-video" playsinline controls preload="none" hidden></video>
+            <button type="button" id="viewer-play" class="viewer-play" hidden>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l11-6.5z"/></svg>
+              <span id="viewer-play-label"></span>
+            </button>
           </div>
         </div>
         <figcaption>

@@ -423,7 +423,7 @@ def cmd_add(args) -> None:
             ext = path.suffix.lower()
             if ext in SKIP_EXT or path.name.lower() == ".ds_store":
                 if ext in {".mov", ".mp4", ".m4v"}:
-                    skipped.append(f"{path.name} (video)")
+                    skipped.append(f"{path.name} (video: add videos from the map page)")
                 continue
             if ext not in IMAGE_EXT:
                 skipped.append(f"{path.name} (not a photo)")
@@ -538,7 +538,8 @@ def cmd_list(args) -> None:
     print(f"{m.get('title')!r}: {len(m['photos'])} photos\n")
     for p in m["photos"]:
         where = ", ".join(x for x in (p.get("place"), p.get("region"), p.get("country")) if x)
-        print(f"{(p.get('t') or '????-??-??')[:10]}  {p['name']:<28} {where}  ({p['lat']:.4f}, {p['lng']:.4f})")
+        kind = f"  [video {int(p.get('dur', 0)) // 60}:{int(p.get('dur', 0)) % 60:02d}]" if p.get("kind") == "video" else ""
+        print(f"{(p.get('t') or '????-??-??')[:10]}  {p['name']:<28} {where}  ({p['lat']:.4f}, {p['lng']:.4f}){kind}")
 
 
 def cmd_remove(args) -> None:
@@ -548,8 +549,8 @@ def cmd_remove(args) -> None:
     for p in vault.manifest["photos"]:
         (gone if p["id"] in targets or p.get("name", "").lower() in targets else keep).append(p)
     for p in gone:
-        for suffix in (".t", ".f"):
-            (vault.photos_dir / f"{p['id']}{suffix}").unlink(missing_ok=True)
+        for f in vault.photos_dir.glob(f"{p['id']}.*"):  # .t, .f, and a video's .v0, .v1 ...
+            f.unlink()
     vault.manifest["photos"] = keep
     vault.save()
     print(f"Removed {len(gone)}; {len(keep)} left.")

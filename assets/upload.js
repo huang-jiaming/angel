@@ -97,7 +97,7 @@ export class Repo {
     const branch = await this.branch();
     let sent = 0;
     const blobs = await eachLimit(files, 4, async (f) => {
-      const sha = await this.blob(f.bytes);
+      const sha = f.sha || (await this.blob(f.bytes));
       onBlob?.(++sent, files.length);
       return { path: f.path, sha };
     });
@@ -273,6 +273,183 @@ async function render(source) {
   return { fullBlob, thumbBlob, w, h };
 }
 
+/* ---------------------------------------------------------------- videos -- */
+
+const VIDEO_EXT = /\.(mov|mp4|m4v|qt)$/i;
+export const isVideo = (file) => (file.type || '').startsWith('video/') || VIDEO_EXT.test(file.name);
+const PART = (location.hostname === 'localhost' && window.__videoPartBytes) || 16 * 1024 * 1024; // GitHub refuses files over 100 MB
+const VIDEO_LONG_EDGE = 1920;
+const VIDEO_BITRATE = 4_500_000; // about 34 MB a minute at 1080p
+
+let mediabunnyJob = null;
+const loadMediabunny = () => (mediabunnyJob ||= import('../vendor/mediabunny.js'));
+
+function iso6709(text) {
+  const m = text.match(/([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)/);
+  if (!m) return null;
+  const lat = Number(m[1]);
+  const lng = Number(m[2]);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180 || (lat === 0 && lng === 0)) return null;
+  return { lat, lng };
+}
+
+function localStamp(d) {
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+// iPhones keep a video's place and time in QuickTime tags, not EXIF.
+async function videoMeta(input) {
+  let gps = null;
+  let when = null;
+  try {
+    const tags = await input.getMetadataTags();
+    for (const [k, v] of Object.entries(tags.raw || {})) {
+      if (typeof v !== 'string') continue;
+      if (!gps && /ISO6709|location|xyz/i.test(k)) gps = iso6709(v);
+      if (!when && /creationdate/i.test(k)) when = v.match(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/)?.[0] || null;
+    }
+    const d = tags.creationTime || tags.date;
+    if (!when && d instanceof Date && !Number.isNaN(d.getTime()) && d.getFullYear() > 1971) when = localStamp(d);
+  } catch {}
+  return { gps, when };
+}
+
+// A fingerprint for big files without reading all of them.
+async function quickHash(file) {
+  const n = 4 * 1024 * 1024;
+  const head = new Uint8Array(await file.slice(0, n).arrayBuffer());
+  const tail = new Uint8Array(await file.slice(Math.max(0, file.size - n)).arrayBuffer());
+  const size = new TextEncoder().encode(String(file.size));
+  const all = new Uint8Array(head.length + tail.length + size.length);
+  all.set(head);
+  all.set(tail, head.length);
+  all.set(size, head.length + tail.length);
+  return hex(await crypto.subtle.digest('SHA-256', all)).slice(0, 20);
+}
+
+const even = (n) => Math.max(2, Math.round(n / 2) * 2);
+
+// Shrinks a video to 1080p H.264 in the browser. The output is streamed: every
+// 16 MB is encrypted and uploaded as soon as it's ready, so a long video never
+// has to sit in memory whole. Returns the uploaded parts and a frame for the poster.
+async function shrinkVideo(file, mb, input, { key, repo, id, onRatio }) {
+  const track = await input.getPrimaryVideoTrack();
+  if (!track) throw new UploadError('unreadable');
+  const dw = await track.getDisplayWidth();
+  const dh = await track.getDisplayHeight();
+  const k = Math.min(1, VIDEO_LONG_EDGE / Math.max(dw, dh));
+  const w = even(dw * k);
+  const h = even(dh * k);
+  const duration = await input.computeDuration();
+  let rate = 30;
+  try {
+    rate = (await track.computePacketStats(90)).averagePacketRate || 30;
+  } catch {}
+  const sourceBitrate = duration > 0 ? (file.size * 8) / duration : VIDEO_BITRATE;
+  const bitrate = Math.round(Math.max(1_000_000, Math.min(VIDEO_BITRATE, sourceBitrate * 0.9)));
+  if (!(await mb.canEncodeVideo('avc', { width: w, height: h, bitrate }))) throw new UploadError('video-unsupported');
+
+  const parts = [];
+  let inflight = Promise.resolve();
+  const ship = async (bytes) => {
+    const idx = parts.length;
+    parts.push(null);
+    const previous = inflight;
+    inflight = (async () => {
+      await previous;
+      const sha = await repo.blob(await vault.seal(key, bytes));
+      parts[idx] = { path: `data/p/${id}.v${idx}`, sha };
+    })();
+    await previous; // at most one upload runs ahead of the encoder
+  };
+  let buffer = new Uint8Array(PART);
+  let fill = 0;
+  let written = 0;
+  const writable = new WritableStream({
+    async write(chunk) {
+      if (chunk.position !== written) throw new UploadError('unreadable', `video output out of order at ${chunk.position}`);
+      const data = chunk.data;
+      for (let off = 0; off < data.length; ) {
+        const n = Math.min(PART - fill, data.length - off);
+        buffer.set(data.subarray(off, off + n), fill);
+        fill += n;
+        off += n;
+        if (fill === PART) {
+          await ship(buffer);
+          buffer = new Uint8Array(PART);
+          fill = 0;
+        }
+      }
+      written += data.length;
+    },
+    async close() {
+      if (fill) await ship(buffer.slice(0, fill));
+      fill = 0;
+    },
+  });
+
+  const output = new mb.Output({
+    format: new mb.Mp4OutputFormat({ fastStart: 'fragmented' }),
+    target: new mb.StreamTarget(writable, { chunked: true, chunkSize: 4 * 1024 * 1024 }),
+  });
+  const video = {
+    width: w, height: h, fit: 'contain', codec: 'avc', bitrate,
+    allowRotationMetadata: false, keyFrameInterval: 2, forceTranscode: true,
+    ...(rate > 31 ? { frameRate: 30 } : {}),
+  };
+  const conversion = await mb.Conversion.init({
+    input, output, tracks: 'primary', video, tags: {},
+    audio: async (audioTrack) => {
+      if (audioTrack.codec === 'aac') return {};
+      for (const codec of ['aac', 'opus']) if (await mb.canEncodeAudio(codec)) return { codec, bitrate: 128_000 };
+      return { discard: true };
+    },
+  });
+  if (!conversion.isValid) {
+    console.error('video conversion not possible', conversion.discardedTracks);
+    throw new UploadError('video-unsupported');
+  }
+  conversion.onProgress = (p) => onRatio?.(p);
+  await conversion.execute();
+  await inflight;
+
+  const sink = new mb.CanvasSink(track, { width: w, height: h, fit: 'contain' });
+  const first = await track.getFirstTimestamp();
+  const frame = await sink.getCanvas(first + Math.min(0.5, duration / 3));
+  if (!frame) throw new UploadError('unreadable');
+  return { parts, poster: frame.canvas, w, h, duration, bytes: written };
+}
+
+async function addVideo(file, ctx) {
+  const mb = await loadMediabunny();
+  const input = new mb.Input({ source: new mb.BlobSource(file), formats: mb.ALL_FORMATS });
+  try {
+    const src = await quickHash(file);
+    if (ctx.knownSrc.has(src)) return { skip: 'duplicate' };
+    const { gps, when } = await videoMeta(input);
+    if (!gps) return { skip: 'noLocation' };
+    const moment = `${file.name.toLowerCase()}|${when}`;
+    if (when && ctx.knownMoment.has(moment)) return { skip: 'duplicate' };
+    const id = randomId();
+    const v = await shrinkVideo(file, mb, input, { key: ctx.key, repo: ctx.repo, id, onRatio: ctx.onRatio });
+    const { fullBlob, thumbBlob } = await render(v.poster);
+    const names = placeName(ctx.geo, gps.lat, gps.lng);
+    names.place = ctx.aliases[names.place] || names.place;
+    const entry = {
+      id, name: file.name, src, t: when,
+      lat: Math.round(gps.lat * 1e6) / 1e6, lng: Math.round(gps.lng * 1e6) / 1e6,
+      ...names, w: v.w, h: v.h, fmt: 'jpg',
+      kind: 'video', dur: Math.round(v.duration * 10) / 10, parts: v.parts.length, size: v.bytes,
+    };
+    ctx.knownSrc.add(src);
+    if (when) ctx.knownMoment.add(moment);
+    return { item: { entry, thumbBlob, fullBlob, uploaded: v.parts } };
+  } finally {
+    input.dispose?.();
+  }
+}
+
 const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
 const randomId = () => hex(crypto.getRandomValues(new Uint8Array(8)));
 const bytesOf = async (blob) => new Uint8Array(await blob.arrayBuffer());
@@ -288,7 +465,7 @@ export async function addPhotos({ files, key, repo, manifest, onProgress, onSave
   const aliases = manifest?.aliases || {};
   const knownSrc = new Set((manifest?.photos || []).map((p) => p.src));
   const knownMoment = new Set((manifest?.photos || []).filter((p) => p.t).map((p) => `${(p.name || '').toLowerCase()}|${p.t}`));
-  const result = { added: [], noLocation: [], duplicate: [], unreadable: [] };
+  const result = { added: [], noLocation: [], duplicate: [], unreadable: [], videoUnsupported: [] };
   let pending = [];
   let savedCount = 0;
 
@@ -300,6 +477,7 @@ export async function addPhotos({ files, key, repo, manifest, onProgress, onSave
     for (const item of batch) {
       files.push({ path: `data/p/${item.entry.id}.t`, bytes: await vault.seal(key, await bytesOf(item.thumbBlob)) });
       files.push({ path: `data/p/${item.entry.id}.f`, bytes: await vault.seal(key, await bytesOf(item.fullBlob)) });
+      if (item.uploaded) files.push(...item.uploaded);
     }
     let merged = null;
     const merge = async (current) => {
@@ -313,7 +491,7 @@ export async function addPhotos({ files, key, repo, manifest, onProgress, onSave
       merged = m;
       return vault.seal(key, new TextEncoder().encode(JSON.stringify(m)));
     };
-    const label = batch.length === 1 ? 'Add 1 photo' : `Add ${batch.length} photos`;
+    const label = batch.length === 1 ? (batch[0].entry.kind === 'video' ? 'Add 1 video' : 'Add 1 photo') : `Add ${batch.length} photos`;
     await repo.commit(files, `${label} from the map page`, merge, (done, total) =>
       onProgress?.({ step: 'save', done: savedCount + Math.floor((done / total) * batch.length), total: savedCount + batch.length + pending.length }),
     );
@@ -322,10 +500,22 @@ export async function addPhotos({ files, key, repo, manifest, onProgress, onSave
     onSaved?.({ added: batch, manifest: merged });
   };
 
+  const ctx = { key, repo, geo, aliases, knownSrc, knownMoment };
   for (let i = 0; i < files.length; i++) {
     const file = files[i];
     onProgress?.({ step: 'prepare', done: i, total: files.length });
     try {
+      if (isVideo(file)) {
+        ctx.onRatio = (ratio) => onProgress?.({ step: 'video', done: i, total: files.length, ratio });
+        const res = await addVideo(file, ctx);
+        if (res.skip === 'duplicate') result.duplicate.push(file.name);
+        else if (res.skip === 'noLocation') result.noLocation.push(file.name);
+        else {
+          pending.push(res.item);
+          await flush();
+        }
+        continue;
+      }
       const raw = await file.arrayBuffer();
       const src = hex(await crypto.subtle.digest('SHA-256', raw)).slice(0, 20);
       if (knownSrc.has(src)) {
@@ -364,7 +554,7 @@ export async function addPhotos({ files, key, repo, manifest, onProgress, onSave
     } catch (err) {
       if (['token', 'denied', 'network', 'busy', 'github'].includes(err?.code)) throw Object.assign(err, { result });
       console.error(file.name, err);
-      result.unreadable.push(file.name);
+      (err?.code === 'video-unsupported' ? result.videoUnsupported : result.unreadable).push(file.name);
     }
   }
   onProgress?.({ step: 'save', done: savedCount, total: savedCount + pending.length });
