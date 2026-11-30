@@ -350,8 +350,8 @@ def iter_sources(paths: list[str], scratch: Path):
                     with z.open(info) as src, open(target, "wb") as out:
                         shutil.copyfileobj(src, out)
             yield from sorted(f for f in dest.rglob("*") if f.is_file())
-        elif p.is_dir():
-            yield from sorted(f for f in p.rglob("*") if f.is_file() and not f.name.startswith("._"))
+        elif p.is_dir():  # skips hidden folders such as .git
+            yield from sorted(f for f in p.rglob("*") if f.is_file() and not any(part.startswith(".") for part in f.relative_to(p).parts))
         elif p.is_file():
             yield p
         else:
