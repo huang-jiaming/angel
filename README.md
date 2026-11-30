@@ -4,7 +4,17 @@ A private map of the places we've been together. Photos sit on the map as little
 
 The site is public on GitHub Pages, but everything in `data/` is encrypted. It shows only a lock screen until you enter the passphrase. Then the photos, places and dates are decrypted in your browser and never sent anywhere.
 
-## Adding photos
+## Adding photos on the site
+
+Unlock the map and press **Add photos**. Everything happens in your browser: it reads where and when each photo was taken, names the place, makes a thumbnail and a display copy without the rest of the metadata, and encrypts them. It then saves the encrypted files to this repo, and everyone sees them a minute or two later, once GitHub Pages updates.
+
+The first time, the page asks for a GitHub key that can write to this repo. This is a [fine-grained personal access token](https://github.com/settings/personal-access-tokens/new) limited to this repository, with **Contents: Read and write**. The page stores it in `data/upload.bin`, encrypted with the passphrase, so anyone who can unlock the map can add photos. When the token expires, the page asks for a new one.
+
+On iPhone, tap **Options** at the top of the photo picker and turn on **Location**, or photos arrive with no place and are skipped.
+
+## Adding photos with the script
+
+Pull first (`git pull`), since the site commits to this repo too.
 
 Export the photos from Apple Photos with their location kept:
 
@@ -36,6 +46,7 @@ Then run `add` again with `--overrides tools/overrides.json`.
 Other commands:
 
 ```sh
+python3 tools/build.py init --title "Every place we've met"   # a new, empty map
 python3 tools/build.py list
 python3 tools/build.py remove IMG_1234.HEIC
 python3 tools/build.py rename "San Bruno" "SFO"   # also applies to future photos

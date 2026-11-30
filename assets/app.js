@@ -20,6 +20,7 @@ const state = {
   index: null,
   ready: false,
   sheet: null, // ids currently shown in the sheet
+  manifest: null,
 };
 
 /* ------------------------------------------------------------------ map -- */
@@ -140,11 +141,13 @@ function limited(task) {
   });
 }
 
+const mime = (id) => (state.byId.get(id)?.fmt === 'jpg' ? 'image/jpeg' : 'image/webp');
 const thumbs = new Map();
 const thumbReady = new Map(); // id -> object URL, once decrypted
+const localFull = new Map(); // id -> object URL of a photo added in this visit
 function thumbURL(id) {
   if (!thumbs.has(id)) {
-    const job = limited(() => vault.imageURL(state.key, `data/p/${id}.t`));
+    const job = limited(() => vault.imageURL(state.key, `data/p/${id}.t`, mime(id)));
     job.then((url) => thumbReady.set(id, url)).catch(() => {});
     thumbs.set(id, job);
   }
@@ -162,13 +165,14 @@ function setThumb(img, id) {
 
 const fulls = new Map();
 function fullURL(id) {
+  if (localFull.has(id)) return Promise.resolve(localFull.get(id));
   if (fulls.has(id)) {
     const hit = fulls.get(id);
     fulls.delete(id);
     fulls.set(id, hit);
     return hit;
   }
-  const job = vault.imageURL(state.key, `data/p/${id}.f`);
+  const job = vault.imageURL(state.key, `data/p/${id}.f`, mime(id));
   fulls.set(id, job);
   if (fulls.size > 14) {
     const [oldId, old] = fulls.entries().next().value;
@@ -385,6 +389,8 @@ function showEverything({ duration = 1400 } = {}) {
 
 let sheetTrigger = null;
 function openSheet(ids, trigger) {
+  if (adder.busy) return;
+  closeAdder();
   sheetTrigger = trigger || null;
   const photos = ids.map((id) => state.byId.get(id)).sort(oldestFirst);
   const { photo: where, places } = mainPlace(ids);
@@ -434,8 +440,12 @@ function openSheet(ids, trigger) {
   $('.sheet-scroll').scrollTop = 0;
   sheet.inert = false;
   sheet.classList.add('is-open');
-  document.body.classList.add('has-sheet');
+  syncPanels();
   requestAnimationFrame(() => $('#sheet-close').focus({ preventScroll: true }));
+}
+
+function syncPanels() {
+  document.body.classList.toggle('has-sheet', !!state.sheet || $('#adder').classList.contains('is-open'));
 }
 
 function closeSheet() {
@@ -444,7 +454,7 @@ function closeSheet() {
   const sheet = $('#sheet');
   sheet.classList.remove('is-open');
   sheet.inert = true;
-  document.body.classList.remove('has-sheet');
+  syncPanels();
   sheetTrigger?.isConnected && sheetTrigger.focus({ preventScroll: true });
 }
 
@@ -531,6 +541,7 @@ document.addEventListener('keydown', (ev) => {
   const viewing = $('#viewer').classList.contains('is-open');
   if (ev.key === 'Escape') {
     if (viewing) closeViewer();
+    else if ($('#adder').classList.contains('is-open')) closeAdder();
     else closeSheet();
   } else if (viewing && ev.key === 'ArrowRight') step(1);
   else if (viewing && ev.key === 'ArrowLeft') step(-1);
@@ -548,6 +559,231 @@ $('#btn-lock').addEventListener('click', () => {
   forget();
   location.reload();
 });
+
+/* ---------------------------------------------------------- adding photos -- */
+
+// The repo this page is served from; photos added here are committed to it.
+const REPO =
+  document.documentElement.dataset.repo ||
+  (() => {
+    const user = location.hostname.match(/^([^.]+)\.github\.io$/)?.[1];
+    const repo = location.pathname.split('/').filter(Boolean)[0];
+    return user && repo ? `${user}/${repo}` : '';
+  })();
+const coarse = matchMedia('(pointer: coarse)');
+const TIP_SEEN = `places-tip-v1:${location.pathname.replace(/[^/]*$/, '')}`;
+const adder = { token: null, busy: false };
+
+async function loadUploadKey() {
+  try {
+    const res = await fetch('data/upload.bin', { cache: 'no-cache' });
+    if (!res.ok) return;
+    const plain = await vault.unseal(state.key, new Uint8Array(await res.arrayBuffer()));
+    adder.token = JSON.parse(new TextDecoder().decode(plain)).token || null;
+  } catch {}
+}
+
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === 'class') node.className = v;
+    else if (k.startsWith('on')) node.addEventListener(k.slice(2), v);
+    else node.setAttribute(k, v);
+  }
+  node.append(...children.filter((c) => c != null && c !== false));
+  return node;
+}
+
+function openAdder(view) {
+  if (state.sheet) closeSheet();
+  const panel = $('#adder');
+  $('#adder-body').replaceChildren(view);
+  $('.adder .sheet-scroll').scrollTop = 0;
+  panel.inert = false;
+  panel.classList.add('is-open');
+  syncPanels();
+}
+
+function closeAdder() {
+  const panel = $('#adder');
+  if (adder.busy || !panel.classList.contains('is-open')) return;
+  panel.classList.remove('is-open');
+  panel.inert = true;
+  syncPanels();
+}
+
+const tip = () =>
+  el('p', { class: 'adder-tip' }, 'On iPhone, tap Options at the top of the photo picker and turn on Location. Without it, photos arrive with no place and can’t be added.');
+
+function setupMessage(err) {
+  if (err?.code === 'token') return 'GitHub didn’t accept that key. Copy it again and paste the whole thing.';
+  if (err?.code === 'denied') return `That key can’t write to ${REPO}. Check that it includes this repository and that Contents is set to Read and write.`;
+  if (err?.code === 'network') return 'Couldn’t reach GitHub. Check your connection and try again.';
+  return 'GitHub couldn’t save the key. Try again in a minute.';
+}
+
+function setupView(message = '') {
+  const input = el('input', {
+    type: 'password', class: 'field', placeholder: 'github_pat_…', autocomplete: 'off',
+    autocapitalize: 'off', spellcheck: 'false', 'aria-label': 'GitHub key',
+  });
+  const error = el('p', { class: 'adder-error', role: 'alert' }, message);
+  const save = el('button', { type: 'submit', class: 'button' }, 'Save key');
+  const form = el('form', { class: 'adder-form' }, input, save, error);
+  form.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    if (!input.value.trim()) return;
+    save.disabled = true;
+    save.textContent = 'Saving…';
+    error.textContent = '';
+    try {
+      const up = await import('./upload.js');
+      await up.saveToken(state.key, REPO, input.value);
+      adder.token = input.value.trim();
+      openAdder(readyView('Key saved. You, and anyone who unlocks this map, can now add photos.'));
+    } catch (err) {
+      console.error(err);
+      error.textContent = setupMessage(err);
+      save.disabled = false;
+      save.textContent = 'Save key';
+    }
+  });
+  const repoName = REPO.split('/')[1] || REPO;
+  return el('div', {},
+    el('p', {}, 'Photos are saved to the GitHub repo behind this page, so it needs a key that can write there. This is a one-time setup: the key is stored here, encrypted with the passphrase.'),
+    el('ol', { class: 'adder-steps' },
+      el('li', {}, el('a', { href: 'https://github.com/settings/personal-access-tokens/new', target: '_blank', rel: 'noopener' }, 'Open GitHub’s new token page'), '.'),
+      el('li', {}, 'Under Repository access, choose Only select repositories, then ', el('strong', {}, repoName), '.'),
+      el('li', {}, 'Under Permissions, add Contents and set it to Read and write.'),
+      el('li', {}, 'Pick an expiry. When it runs out, this page asks for a new key.'),
+      el('li', {}, 'Generate the token and paste it here.')),
+    form);
+}
+
+function readyView(note) {
+  return el('div', {},
+    note ? el('p', { class: 'adder-note' }, note) : null,
+    el('p', {}, 'Choose photos from your library. Each one goes where it was taken.'),
+    el('button', { type: 'button', class: 'button', onclick: pickPhotos }, 'Choose photos'),
+    tip());
+}
+
+function progressView() {
+  const fill = el('span');
+  const status = el('p', { class: 'adder-status', 'aria-live': 'polite' }, 'Getting ready…');
+  const view = el('div', {},
+    el('div', { class: 'progress', role: 'progressbar', 'aria-label': 'Adding photos' }, fill),
+    status,
+    el('p', { class: 'adder-hint' }, 'Keep this page open until it finishes.'));
+  view.update = (text, ratio) => {
+    status.textContent = text;
+    fill.style.width = `${Math.round(Math.min(1, ratio) * 100)}%`;
+  };
+  return view;
+}
+
+function failureMessage(err) {
+  if (err?.code === 'network') return 'The connection to GitHub dropped. Photos saved so far are safe; choose the rest again to finish.';
+  if (err?.code === 'busy') return 'Someone else was saving at the same moment. Wait a minute, then choose the rest again.';
+  return 'GitHub had a problem saving. Photos saved so far are safe; try the rest again in a minute.';
+}
+
+function doneView(result, err) {
+  const n = result.added.length;
+  const skipped = (title, names) =>
+    names.length ? el('details', { class: 'adder-skipped' }, el('summary', {}, `${title} (${names.length})`), el('p', {}, names.join(', '))) : null;
+  return el('div', {},
+    err ? el('p', { class: 'adder-error' }, failureMessage(err)) : null,
+    n ? el('h3', { class: 'adder-result' }, `Added ${plural(n, 'photo')}`) : el('h3', { class: 'adder-result' }, 'No photos added'),
+    n ? el('p', {}, 'They’re on your map now. Everyone else sees them in a minute or two, once GitHub updates the site.') : null,
+    skipped('No location, so not added', result.noLocation),
+    skipped('Already on the map', result.duplicate),
+    skipped('Couldn’t be opened', result.unreadable),
+    result.noLocation.length ? tip() : null,
+    el('button', { type: 'button', class: 'button', onclick: pickPhotos }, 'Add more photos'));
+}
+
+function pickPhotos() {
+  $('#file-input').click();
+}
+
+// Photos just saved show at once from memory; the site itself updates a minute later.
+function absorb(added, manifest) {
+  for (const { entry, thumbBlob, fullBlob } of added) {
+    const url = URL.createObjectURL(thumbBlob);
+    thumbReady.set(entry.id, url);
+    thumbs.set(entry.id, Promise.resolve(url));
+    localFull.set(entry.id, URL.createObjectURL(fullBlob));
+  }
+  if (manifest) {
+    state.manifest = manifest;
+    setPhotos(manifest.photos || []);
+  }
+}
+
+async function addFiles(files) {
+  if (!files.length || adder.busy) return;
+  adder.busy = true;
+  const panel = $('#adder');
+  const view = progressView();
+  openAdder(view);
+  panel.classList.add('is-busy');
+  const before = new Set(state.photos.map((p) => p.id));
+  let result;
+  let failure = null;
+  try {
+    const up = await import('./upload.js');
+    result = await up.addPhotos({
+      files,
+      key: state.key,
+      repo: new up.Repo(adder.token, REPO),
+      manifest: state.manifest,
+      onProgress: ({ step, done, total }) =>
+        step === 'prepare'
+          ? view.update(`Preparing ${done + 1} of ${total}`, (done / total) * 0.6)
+          : view.update(total ? `Saving ${Math.min(done, total)} of ${total}` : 'Saving', 0.6 + 0.4 * (total ? done / total : 1)),
+      onSaved: ({ added, manifest }) => absorb(added, manifest),
+    });
+  } catch (err) {
+    console.error(err);
+    failure = err;
+    result = err.result || { added: [], noLocation: [], duplicate: [], unreadable: [] };
+  }
+  adder.busy = false;
+  panel.classList.remove('is-busy');
+  if (failure && (failure.code === 'token' || failure.code === 'denied')) {
+    adder.token = null;
+    openAdder(setupView('The saved GitHub key stopped working, maybe because it expired. Paste a new one. Photos saved so far are safe.'));
+    return;
+  }
+  openAdder(doneView(result, failure));
+  const fresh = state.photos.filter((p) => !before.has(p.id)).map((p) => p.id);
+  if (fresh.length) {
+    const opts = { padding: viewPadding(), duration: calm() ? 0 : 1400, essential: true, maxZoom: 13 };
+    if (fresh.length === 1 || spreadMeters(fresh) < 200) {
+      const p = state.byId.get(fresh[0]);
+      map.flyTo({ ...opts, center: [p.lng, p.lat], zoom: 13 });
+    } else map.fitBounds(boundsOf(fresh), opts);
+  }
+}
+
+$('#btn-add').addEventListener('click', () => {
+  if (adder.busy) return openAdder($('#adder-body').firstChild);
+  if (!adder.token) return openAdder(setupView());
+  let seen = true;
+  try {
+    seen = !!localStorage.getItem(TIP_SEEN);
+    localStorage.setItem(TIP_SEEN, '1');
+  } catch {}
+  if (coarse.matches && !seen) return openAdder(readyView());
+  pickPhotos();
+});
+$('#file-input').addEventListener('change', (ev) => {
+  const files = [...ev.target.files];
+  ev.target.value = '';
+  addFiles(files);
+});
+$('#adder-close').addEventListener('click', closeAdder);
 
 /* --------------------------------------------------------------- lock -- */
 
@@ -577,19 +813,33 @@ function describe(photos) {
   return `${plural(photos.length, 'photo')} across ${plural(places, 'place')}${since}`;
 }
 
-async function begin(key, manifest, { quick = false } = {}) {
-  state.key = key;
-  state.photos = (manifest.photos || []).filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lng)).sort(oldestFirst);
+function setPhotos(list) {
+  state.photos = list.filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lng)).sort(oldestFirst);
   state.byId = new Map(state.photos.map((p) => [p.id, p]));
   state.index = new window.Supercluster({ radius: 60, maxZoom: 16, minPoints: 2 });
   state.index.load(
     state.photos.map((p) => ({ type: 'Feature', geometry: { type: 'Point', coordinates: [p.lng, p.lat] }, properties: { id: p.id } })),
   );
+  leafCache.clear();
+  for (const rec of live.values()) {
+    cancelAnimationFrame(rec.raf);
+    rec.marker.remove();
+  }
+  live.clear();
+  lastZoom = null;
+  $('#summary').textContent = describe(state.photos);
+  render();
+}
+
+async function begin(key, manifest, { quick = false } = {}) {
+  state.key = key;
+  state.manifest = manifest;
+  setPhotos(manifest.photos || []);
+  loadUploadKey();
 
   const title = manifest.title || DEFAULT_TITLE;
   document.title = title;
   $('#title').textContent = title;
-  $('#summary').textContent = describe(state.photos);
   // warm the thumbnails of the first stacks while the map flies
   state.photos.slice(-12).forEach((p) => thumbURL(p.id));
 

@@ -95,7 +95,7 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round
 .masthead {
   position: fixed; z-index: 3; pointer-events: none;
   top: max(22px, env(safe-area-inset-top)); left: max(26px, env(safe-area-inset-left));
-  max-width: min(560px, calc(100vw - 110px));
+  max-width: min(560px, calc(100vw - 250px));
   opacity: 0; transform: translateY(-6px);
   transition: opacity .8s ease .5s, transform .8s var(--ease-out) .5s;
 }
@@ -118,7 +118,7 @@ body.is-open .scrim, body.is-open .masthead { opacity: 1; transform: none; }
 .tools { position: fixed; z-index: 4; display: flex; flex-direction: column; gap: 10px;
   opacity: 0; pointer-events: none; transition: opacity .6s ease .8s; }
 body.is-open .tools { opacity: 1; pointer-events: auto; }
-.tools-top { top: max(22px, env(safe-area-inset-top)); right: max(18px, env(safe-area-inset-right)); }
+.tools-top { top: max(22px, env(safe-area-inset-top)); right: max(18px, env(safe-area-inset-right)); flex-direction: row; align-items: center; }
 .tools-bottom { bottom: max(26px, calc(env(safe-area-inset-bottom) + 12px)); right: max(18px, env(safe-area-inset-right)); }
 .tool-pair { display: flex; flex-direction: column; border-radius: 22px; background: var(--surface);
   box-shadow: 0 0 0 1px var(--line), 0 6px 18px -8px rgb(var(--shade) / .35);
@@ -137,6 +137,14 @@ body.is-open .tools { opacity: 1; pointer-events: auto; }
 .tool:active { transform: scale(.96); }
 body.has-sheet .tools-bottom { opacity: 0; pointer-events: none; transition-delay: 0s; }
 @media (min-width: 721px) { body.has-sheet .tools-bottom { opacity: 1; pointer-events: auto; right: 440px; } }
+
+.tool-wide { width: auto; padding: 0 18px 0 13px; border-radius: 22px; display: inline-flex; align-items: center; gap: 8px;
+  font: 600 14.5px/1 var(--sans); letter-spacing: .005em; }
+@media (max-width: 600px) {
+  .masthead { max-width: calc(100vw - 150px); }
+  .tool-wide { width: 44px; padding: 0; justify-content: center; }
+  .tool-wide span { display: none; }
+}
 
 /* --------------------------------------------------------------- prints -- */
 
@@ -235,6 +243,44 @@ body.has-sheet .tools-bottom { opacity: 0; pointer-events: none; transition-dela
   .sheet-head { padding-top: 26px; }
   .sheet-head h2 { font-size: 30px; }
 }
+
+/* ---------------------------------------------------------- add photos -- */
+
+.adder { z-index: 21; }
+.adder-body { padding-bottom: 8px; }
+.adder-body p { margin: 0 0 14px; font-size: 15px; line-height: 1.5; }
+.adder-body a { color: var(--ink); text-underline-offset: 3px; }
+.adder-steps { margin: 0 0 20px; padding-left: 22px; }
+.adder-steps li { margin: 0 0 8px; font-size: 15px; line-height: 1.45; padding-left: 2px; }
+.adder-form { display: grid; gap: 10px; }
+.field {
+  width: 100%; height: 46px; padding: 0 14px; border-radius: 10px; border: 1px solid var(--line);
+  background: var(--surface-solid); color: var(--ink); font: 400 16px/1 var(--sans);
+}
+.field:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; border-color: transparent; }
+.button {
+  width: 100%; height: 46px; padding: 0 20px; border: 0; border-radius: 10px; cursor: pointer;
+  background: var(--accent); color: var(--on-accent); font: 600 15px/1 var(--sans);
+}
+.button:disabled { opacity: .6; cursor: progress; }
+.button:active { transform: scale(.99); }
+.adder-error { color: var(--danger); font-size: 14px !important; margin: 0 !important; }
+.adder-error:empty { display: none; }
+.adder-note { color: var(--muted); }
+.adder-tip {
+  margin: 16px 0 0 !important; padding: 12px 14px; border-radius: 10px;
+  background: color-mix(in srgb, var(--harbour) 30%, transparent); color: var(--ink); font-size: 14px !important;
+}
+.progress { height: 6px; margin: 6px 0 14px; border-radius: 3px; background: var(--line); overflow: hidden; }
+.progress span { display: block; height: 100%; width: 0; background: var(--accent); border-radius: 3px; transition: width .35s var(--ease-out); }
+.adder-status { font-variant-numeric: tabular-nums; margin-bottom: 4px !important; }
+.adder-hint { color: var(--muted); font-size: 14px !important; }
+.adder-result { margin: 2px 0 8px; font: italic 400 26px/1.1 var(--serif); letter-spacing: -0.01em; }
+.adder-skipped { margin: 0 0 10px; font-size: 14px; color: var(--muted); }
+.adder-skipped summary { cursor: pointer; color: var(--ink); padding: 2px 0; }
+.adder-skipped p { margin: 6px 0 0 !important; font-size: 14px !important; word-break: break-word; }
+.adder .adder-body > div > .button { margin-top: 6px; }
+.adder.is-busy .close { visibility: hidden; }
 
 /* --------------------------------------------------------------- viewer -- */
 

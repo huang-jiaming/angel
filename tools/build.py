@@ -13,6 +13,7 @@ Nothing readable is written to data/: file names are random and every file,
 including the list of photos, is ciphertext.
 
 Usage
+  PLACES_PASSPHRASE='...' python3 tools/build.py init
   PLACES_PASSPHRASE='...' python3 tools/build.py add ~/Desktop/export.zip
   python3 tools/build.py add photos/ --overrides tools/overrides.json
   python3 tools/build.py list
@@ -514,6 +515,23 @@ def cmd_add(args) -> None:
         print(f"\nNo date found in {len(undated)}: " + ", ".join(undated[:12]))
 
 
+def cmd_init(args) -> None:
+    """Start an empty map, ready for photos added here or from the page."""
+    data = Path(args.data)
+    if (data / "lock.json").exists() and not args.force:
+        sys.exit(f"{data} already holds a map. Use --force to replace it (its photos will be gone).")
+    if args.force and data.exists():
+        shutil.rmtree(data)
+    vault = Vault(data, create=True)
+    if args.title:
+        vault.manifest["title"] = args.title
+    for pair in args.alias or []:
+        old, _, new = pair.partition("=")
+        vault.manifest.setdefault("aliases", {})[old] = new
+    vault.save()
+    print(f"Empty map ready in {data}.")
+
+
 def cmd_list(args) -> None:
     vault = Vault(Path(args.data))
     m = vault.manifest
@@ -563,6 +581,9 @@ def cmd_rekey(args) -> None:
     new_key = derive_key(new_pass, salt, ITERATIONS)
     for f in sorted(old.photos_dir.iterdir()):
         f.write_bytes(seal(new_key, unseal(old.key, f.read_bytes())))
+    upload = old.data / "upload.bin"  # the GitHub key the page uses to save photos
+    if upload.exists():
+        upload.write_bytes(seal(new_key, unseal(old.key, upload.read_bytes())))
     old.key, old.salt, old.iterations = new_key, salt, ITERATIONS
     old.save()
     print("Passphrase changed. Anyone who ticked 'Remember on this device' will be asked again.")
@@ -578,6 +599,12 @@ def main() -> None:
     a.add_argument("--overrides", help="JSON file with per-photo fixes")
     a.add_argument("--title")
     a.set_defaults(func=cmd_add)
+
+    i = sub.add_parser("init", help="start an empty map with a passphrase")
+    i.add_argument("--title")
+    i.add_argument("--alias", action="append", help='rename a place for every photo, e.g. "San Bruno=SFO"')
+    i.add_argument("--force", action="store_true", help="replace an existing map")
+    i.set_defaults(func=cmd_init)
 
     sub.add_parser("list", help="list what's on the map").set_defaults(func=cmd_list)
 
