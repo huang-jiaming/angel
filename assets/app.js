@@ -300,7 +300,7 @@ const vanish = (btn, ms) => btn.animate([{ opacity: 1 }, { opacity: 0, transform
 
 function render() {
   if (!state.ready || !state.index) return;
-  const zoom = Math.min(17, Math.round(map.getZoom()));
+  const zoom = Math.min(18, Math.round(map.getZoom()));
   const features = state.index.getClusters(queryBox(), zoom);
   const dir = lastZoom === null ? 0 : Math.sign(zoom - lastZoom);
   lastZoom = zoom;
@@ -365,11 +365,11 @@ function openStack(feature, leaves, trigger) {
     return openViewer(same, p.id, trigger);
   }
   const expansion = state.index.getClusterExpansionZoom(feature.properties.cluster_id);
-  if (spreadMeters(leaves) < 150 || expansion > 17 || map.getZoom() >= 16.5) return openSheet(leaves, trigger);
+  if (spreadMeters(leaves) < 150 || expansion > 18 || map.getZoom() >= 16.5) return openSheet(leaves, trigger);
   const cam = map.cameraForBounds(boundsOf(leaves), { padding: viewPadding(), maxZoom: 17 });
   map.flyTo({
     center: cam?.center ?? feature.geometry.coordinates,
-    zoom: Math.min(17, Math.max(expansion + 0.25, cam?.zoom ?? 0)),
+    zoom: Math.min(18, Math.max(expansion + 0.25, cam?.zoom ?? 0)),
     duration: calm() ? 0 : 1000,
     curve: 1.3,
     essential: true,
@@ -899,13 +899,15 @@ function describe(photos) {
   const places = new Set(photos.map(placeKey)).size;
   const first = photos.find((p) => p.t);
   const since = first ? `, since ${monthFmt.format(parseTime(first.t))}` : '';
-  return `${plural(photos.length, 'photo')} across ${plural(places, 'place')}${since}`;
+  const videos = photos.filter((p) => p.kind === 'video').length;
+  const what = videos ? `${plural(photos.length - videos, 'photo')} and ${plural(videos, 'video')}` : plural(photos.length, 'photo');
+  return `${what} across ${plural(places, 'place')}${since}`;
 }
 
 function setPhotos(list) {
   state.photos = list.filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lng)).sort(oldestFirst);
   state.byId = new Map(state.photos.map((p) => [p.id, p]));
-  state.index = new window.Supercluster({ radius: 60, maxZoom: 16, minPoints: 2 });
+  state.index = new window.Supercluster({ radius: 60, maxZoom: 18, minPoints: 2 }); // grouped up to full zoom, so prints never pile up
   state.index.load(
     state.photos.map((p) => ({ type: 'Feature', geometry: { type: 'Point', coordinates: [p.lng, p.lat] }, properties: { id: p.id } })),
   );
