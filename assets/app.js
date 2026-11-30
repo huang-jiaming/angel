@@ -755,6 +755,7 @@ function progressView() {
     el('p', { class: 'adder-hint' }, 'Keep this page open and the screen on until it finishes.'));
   view.update = (text, ratio) => {
     status.textContent = text;
+    view.ratio = ratio;
     fill.style.width = `${Math.round(Math.min(1, ratio) * 100)}%`;
   };
   return view;
@@ -763,7 +764,7 @@ function progressView() {
 function failureMessage(err) {
   if (err?.code === 'network') return 'The connection to GitHub dropped. Photos saved so far are safe; choose the rest again to finish.';
   if (err?.code === 'busy') return 'Someone else was saving at the same moment. Wait a minute, then choose the rest again.';
-  return 'GitHub had a problem saving. Photos saved so far are safe; try the rest again in a minute.';
+  return `GitHub had a problem saving${err?.status ? ` (error ${err.status})` : ''}. Photos saved so far are safe; try the rest again in a minute.`;
 }
 
 function doneView(result, err) {
@@ -821,8 +822,10 @@ async function addFiles(files) {
       key: state.key,
       repo: new up.Repo(adder.token, REPO),
       manifest: state.manifest,
-      onProgress: ({ step, done, total, ratio }) =>
-        step === 'video'
+      onProgress: ({ step, done, total, ratio, seconds }) =>
+        step === 'pause'
+          ? seconds && view.update(`GitHub asked for a short break. Carrying on in ${seconds < 90 ? `${seconds} seconds` : `${Math.ceil(seconds / 60)} minutes`}.`, view.ratio ?? 0)
+          : step === 'video'
           ? view.update(`Shrinking and saving video, ${Math.round(ratio * 100)}% (${done + 1} of ${total})`, ratio)
           : step === 'prepare'
             ? view.update(`Preparing ${done + 1} of ${total}`, (done / total) * 0.6)

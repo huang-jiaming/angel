@@ -11,7 +11,7 @@ import * as vault from './vault.js';
 
 const THUMB = 256;
 const FULL = 2000;
-const PER_COMMIT = 24;
+const PER_COMMIT = 12;
 const RAW = 'application/vnd.github.raw';
 const API = (location.hostname === 'localhost' && window.__githubApi) || 'https://api.github.com';
 const DEFAULT_TITLE = 'Every place we’ve met';
@@ -44,41 +44,89 @@ async function eachLimit(items, limit, fn) {
   return out;
 }
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// GitHub allows about 80 writes a minute and 500 an hour through its API
+// (its "secondary rate limit"). Writes are spaced out to stay under the first;
+// when GitHub still asks for a pause, we wait and carry on.
+const WRITE_GAP = 900;
+let nextWrite = 0;
+async function paceWrite() {
+  const now = Date.now();
+  const wait = Math.max(0, nextWrite - now);
+  nextWrite = Math.max(now, nextWrite) + WRITE_GAP;
+  if (wait) await sleep(wait);
+}
+
+function pauseFor(res, attempt) {
+  const after = Number(res.headers.get('retry-after'));
+  if (after > 0) return after;
+  const reset = Number(res.headers.get('x-ratelimit-reset'));
+  if (res.headers.get('x-ratelimit-remaining') === '0' && reset) return Math.max(1, Math.ceil(reset - Date.now() / 1000) + 1);
+  return Math.min(300, 60 * 2 ** Math.min(attempt, 2));
+}
+
 export class Repo {
   constructor(token, name) {
     this.token = token.trim();
     this.name = name;
+    this.onPause = null; // (seconds) => void, while waiting on GitHub
   }
 
   async call(method, path, body, accept) {
-    let res;
-    try {
-      res = await fetch(`${API}/repos/${this.name}${path}`, {
-        method,
-        cache: 'no-store',
-        headers: {
-          Authorization: `Bearer ${this.token}`,
-          Accept: accept || 'application/vnd.github+json',
-          'X-GitHub-Api-Version': '2022-11-28',
-          ...(body ? { 'Content-Type': 'application/json' } : {}),
-        },
-        body: body ? JSON.stringify(body) : undefined,
-      });
-    } catch {
-      throw new UploadError('network');
-    }
-    if (!res.ok) {
+    const payload = body ? JSON.stringify(body) : undefined;
+    for (let attempt = 0; ; attempt++) {
+      if (method !== 'GET') await paceWrite();
+      let res;
+      try {
+        res = await fetch(`${API}/repos/${this.name}${path}`, {
+          method,
+          cache: 'no-store',
+          headers: {
+            Authorization: `Bearer ${this.token}`,
+            Accept: accept || 'application/vnd.github+json',
+            'X-GitHub-Api-Version': '2022-11-28',
+            ...(payload ? { 'Content-Type': 'application/json' } : {}),
+          },
+          body: payload,
+        });
+      } catch {
+        if (attempt < 4) {
+          await sleep(2000 * 2 ** attempt);
+          continue;
+        }
+        throw new UploadError('network');
+      }
+      if (res.ok) {
+        if (accept === RAW) return new Uint8Array(await res.arrayBuffer());
+        return res.status === 204 ? null : res.json();
+      }
+      let message = '';
+      try {
+        message = (await res.clone().json()).message || '';
+      } catch {}
+      const limited = res.status === 429 || (res.status === 403 && (/rate limit|abuse/i.test(message) || res.headers.get('x-ratelimit-remaining') === '0'));
+      if (limited && attempt < 10) {
+        const seconds = Math.min(3900, pauseFor(res, attempt));
+        this.onPause?.(seconds);
+        await sleep(seconds * 1000);
+        this.onPause?.(0);
+        continue;
+      }
+      if (res.status >= 500 && attempt < 4) {
+        await sleep(3000 * 2 ** attempt);
+        continue;
+      }
       const code =
         res.status === 401 ? 'token'
         : res.status === 403 || res.status === 404 ? 'denied'
-        : res.status === 409 || res.status === 422 ? 'conflict'
+        : (res.status === 409 || res.status === 422) && path.startsWith('/git/refs') ? 'conflict'
+        : limited ? 'busy'
         : 'github';
-      const err = new UploadError(code, `GitHub ${res.status} on ${method} ${path}`);
+      const err = new UploadError(code, `GitHub ${res.status} on ${method} ${path}: ${message}`);
       err.status = res.status;
       throw err;
     }
-    if (accept === RAW) return new Uint8Array(await res.arrayBuffer());
-    return res.status === 204 ? null : res.json();
   }
 
   async branch() {
@@ -461,6 +509,7 @@ const bytesOf = async (blob) => new Uint8Array(await blob.arrayBuffer());
  * Resolves to { added, noLocation, duplicate, unreadable } (file names).
  */
 export async function addPhotos({ files, key, repo, manifest, onProgress, onSaved }) {
+  repo.onPause = (seconds) => onProgress?.({ step: 'pause', seconds });
   const geo = await loadCities();
   const aliases = manifest?.aliases || {};
   const knownSrc = new Set((manifest?.photos || []).map((p) => p.src));
