@@ -1,0 +1,7 @@
+pillow>=10
+pillow-heif>=0.16
+cryptography>=42
+numpy>=1.26
+reverse_geocoder>=1.5
+geonamescache>=2.0
+pycountry>=23

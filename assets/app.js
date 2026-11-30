@@ -1,0 +1,672 @@
+import * as maplibregl from '../vendor/maplibre-gl.js';
+import { buildStyle } from './map-style.js';
+import * as vault from './vault.js';
+
+const $ = (sel, root = document) => root.querySelector(sel);
+// one key per map: several maps can live on the same domain (huang-jiaming.github.io/nancy/, /angel/)
+const REMEMBER = `places-key-v1:${location.pathname.replace(/[^/]*$/, '')}`;
+const DEFAULT_TITLE = 'Every place we’ve met';
+
+const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
+const darkScheme = matchMedia('(prefers-color-scheme: dark)');
+const narrow = matchMedia('(max-width: 720px)');
+const calm = () => reduceMotion.matches;
+const scheme = () => (darkScheme.matches ? 'dark' : 'light');
+
+const state = {
+  key: null,
+  photos: [],
+  byId: new Map(),
+  index: null,
+  ready: false,
+  sheet: null, // ids currently shown in the sheet
+};
+
+/* ------------------------------------------------------------------ map -- */
+
+maplibregl.setWorkerUrl(new URL('../vendor/maplibre-gl-worker.js', import.meta.url).href);
+
+const map = new maplibregl.Map({
+  container: 'map',
+  style: buildStyle(scheme()),
+  center: [112, 24],
+  zoom: narrow.matches ? 0.7 : 1.5,
+  minZoom: 0.4,
+  maxZoom: 18,
+  attributionControl: false,
+  dragRotate: false,
+  pitchWithRotate: false,
+  touchPitch: false,
+  fadeDuration: 180,
+  localIdeographFontFamily:
+    '"PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Source Han Sans SC", "Microsoft YaHei", sans-serif',
+});
+map.touchZoomRotate.disableRotation();
+map.keyboard.disableRotation();
+map.addControl(new maplibregl.AttributionControl({ compact: true }), 'bottom-left');
+const mapLoaded = new Promise((resolve) => map.once('load', resolve));
+if (location.hostname === 'localhost') window.__map = map; // for local testing only
+darkScheme.addEventListener('change', () => map.setStyle(buildStyle(scheme())));
+
+/* -------------------------------------------------------------- helpers -- */
+
+function parseTime(t) {
+  if (!t) return null;
+  const [d, time = '12:00:00'] = t.split('T');
+  const [y, m, day] = d.split('-').map(Number);
+  const [h, mi, s] = time.split(':').map(Number);
+  return new Date(y, m - 1, day, h || 0, mi || 0, s || 0);
+}
+const dayFmt = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
+const monthFmt = new Intl.DateTimeFormat('en-GB', { month: 'long', year: 'numeric' });
+const dayLabel = (p) => (p.t ? dayFmt.format(parseTime(p.t)) : 'Date unknown');
+const plural = (n, one, many = `${one}s`) => `${n.toLocaleString('en')} ${n === 1 ? one : many}`;
+const unique = (list) => list.filter((v, i) => v && list.indexOf(v) === i);
+const placeKey = (p) => `${p.place}|${p.region}|${p.country}`;
+const fullPlace = (p) => unique([p.place, p.region, p.country]).join(', ');
+const regionLine = (p) => unique([p.region, p.country]).filter((v) => v !== p.place).join(', ');
+const oldestFirst = (a, b) => (a.t || '9').localeCompare(b.t || '9');
+const newestFirst = (a, b) => (b.t || '').localeCompare(a.t || '');
+
+function hash(text) {
+  let h = 2166136261;
+  for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 16777619);
+  return h >>> 0;
+}
+// Each print gets its own small, stable tilt, like photos dropped on a table.
+const tilt = (id, layer) => ((hash(`${id}:${layer}`) % 1000) / 1000) * 9 - 4.5 + [0, -6, 7][layer];
+
+function boundsOf(ids) {
+  const b = new maplibregl.LngLatBounds();
+  for (const id of ids) {
+    const p = state.byId.get(id);
+    b.extend([p.lng, p.lat]);
+  }
+  return b;
+}
+
+function spreadMeters(ids) {
+  const a = state.byId.get(ids[0]);
+  let max = 0;
+  for (const id of ids) {
+    const p = state.byId.get(id);
+    const x = (p.lng - a.lng) * Math.cos(((p.lat + a.lat) / 2) * (Math.PI / 180));
+    const y = p.lat - a.lat;
+    max = Math.max(max, Math.hypot(x, y) * 111320);
+  }
+  return max;
+}
+
+function mainPlace(ids) {
+  const counts = new Map();
+  for (const id of ids) {
+    const p = state.byId.get(id);
+    counts.set(placeKey(p), (counts.get(placeKey(p)) || 0) + 1);
+  }
+  const top = [...counts.entries()].sort((a, b) => b[1] - a[1])[0][0];
+  return { photo: ids.map((id) => state.byId.get(id)).find((p) => placeKey(p) === top), places: counts.size };
+}
+
+function viewPadding() {
+  const w = map.getContainer().clientWidth;
+  const h = map.getContainer().clientHeight;
+  const head = $('.masthead').getBoundingClientRect().bottom;
+  const sheetOpen = !!state.sheet;
+  const pad = {
+    top: Math.min(head + 36, h * 0.35),
+    bottom: 56 + (sheetOpen && narrow.matches ? $('#sheet').offsetHeight : 0),
+    left: 40,
+    right: narrow.matches ? 40 : 76 + (sheetOpen ? $('#sheet').offsetWidth + 16 : 0),
+  };
+  if (pad.top + pad.bottom > h - 80) pad.bottom = Math.max(24, h - 80 - pad.top);
+  if (pad.left + pad.right > w - 80) pad.right = Math.max(24, w - 80 - pad.left);
+  return pad;
+}
+
+/* ---------------------------------------------------- decrypted images -- */
+
+let running = 0;
+const waiting = [];
+function limited(task) {
+  return new Promise((resolve, reject) => {
+    const run = () => {
+      running++;
+      task().then(resolve, reject).finally(() => {
+        running--;
+        waiting.shift()?.();
+      });
+    };
+    running < 6 ? run() : waiting.push(run);
+  });
+}
+
+const thumbs = new Map();
+const thumbReady = new Map(); // id -> object URL, once decrypted
+function thumbURL(id) {
+  if (!thumbs.has(id)) {
+    const job = limited(() => vault.imageURL(state.key, `data/p/${id}.t`));
+    job.then((url) => thumbReady.set(id, url)).catch(() => {});
+    thumbs.set(id, job);
+  }
+  return thumbs.get(id);
+}
+
+// Show a thumbnail; if it was decrypted before, show it at once with no fade.
+function setThumb(img, id) {
+  const url = thumbReady.get(id);
+  if (url) {
+    img.src = url;
+    img.classList.add('is-in');
+  } else setImage(img, thumbURL(id));
+}
+
+const fulls = new Map();
+function fullURL(id) {
+  if (fulls.has(id)) {
+    const hit = fulls.get(id);
+    fulls.delete(id);
+    fulls.set(id, hit);
+    return hit;
+  }
+  const job = vault.imageURL(state.key, `data/p/${id}.f`);
+  fulls.set(id, job);
+  if (fulls.size > 14) {
+    const [oldId, old] = fulls.entries().next().value;
+    fulls.delete(oldId);
+    old.then((u) => setTimeout(() => URL.revokeObjectURL(u), 2000)).catch(() => {});
+  }
+  return job;
+}
+
+function setImage(img, urlPromise) {
+  img.classList.remove('is-in');
+  urlPromise
+    .then((url) => {
+      img.onload = () => img.classList.add('is-in');
+      img.src = url;
+    })
+    .catch(() => img.classList.add('is-missing'));
+}
+
+/* ------------------------------------------------------------ clusters -- */
+
+const live = new Map(); // key -> marker record
+const leafCache = new Map();
+let lastZoom = null;
+let firstReveal = true;
+
+function leavesOf(feature) {
+  if (!feature.properties.cluster) return [feature.properties.id];
+  const cid = feature.properties.cluster_id;
+  if (!leafCache.has(cid)) {
+    const ids = state.index.getLeaves(cid, Infinity).map((f) => f.properties.id);
+    ids.sort((a, b) => newestFirst(state.byId.get(a), state.byId.get(b)));
+    leafCache.set(cid, ids);
+  }
+  return leafCache.get(cid);
+}
+
+function queryBox() {
+  if (map.getZoom() < 4) return [-180, -85, 180, 85];
+  const b = map.getBounds();
+  const w = b.getWest(), e = b.getEast(), s = b.getSouth(), n = b.getNorth();
+  const dx = (e - w) * 0.3, dy = (n - s) * 0.3;
+  return [w - dx, Math.max(-85, s - dy), e + dx, Math.min(85, n + dy)];
+}
+
+const printWidth = (n) => (n === 1 ? 46 : n < 5 ? 52 : n < 25 ? 56 : 60);
+
+function makeMarker(key, feature, leaves) {
+  const n = leaves.length;
+  const el = document.createElement('div');
+  el.className = 'pin';
+  el.style.zIndex = String(10 + Math.min(n, 900));
+
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = n > 1 ? 'stack is-many' : 'stack';
+  btn.style.setProperty('--w', `${printWidth(n)}px`);
+  const lead = state.byId.get(leaves[0]);
+  const { photo: where } = mainPlace(leaves);
+  btn.setAttribute(
+    'aria-label',
+    n > 1 ? `${plural(n, 'photo')} around ${where.place}` : `Photo from ${lead.place}, ${dayLabel(lead)}`,
+  );
+
+  for (let layer = Math.min(n, 3) - 1; layer >= 0; layer--) {
+    const print = document.createElement('span');
+    print.className = layer ? `print under under-${layer}` : 'print';
+    print.style.setProperty('--tilt', `${tilt(leaves[0], layer).toFixed(2)}deg`);
+    const img = document.createElement('img');
+    img.alt = '';
+    img.decoding = 'async';
+    img.draggable = false;
+    print.append(img);
+    setThumb(img, leaves[layer]);
+    if (layer === 0 && n > 1) {
+      const count = document.createElement('span');
+      count.className = 'count';
+      count.textContent = n.toLocaleString('en');
+      print.append(count);
+    }
+    btn.append(print);
+  }
+  el.append(btn);
+  btn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    openStack(feature, leaves, btn);
+  });
+
+  const at = feature.geometry.coordinates.slice();
+  const marker = new maplibregl.Marker({ element: el, anchor: 'center', opacityWhenCovered: '0' })
+    .setLngLat(at)
+    .addTo(map);
+  return { key, el, btn, marker, leaves, at, raf: 0 };
+}
+
+function slide(rec, from, to, ms, done) {
+  cancelAnimationFrame(rec.raf);
+  let [fx, fy] = from;
+  const [tx, ty] = to;
+  if (tx - fx > 180) fx += 360;
+  else if (fx - tx > 180) fx -= 360;
+  const start = performance.now();
+  const step = (now) => {
+    const k = Math.min(1, (now - start) / ms);
+    const e = 1 - (1 - k) ** 3;
+    rec.marker.setLngLat([fx + (tx - fx) * e, fy + (ty - fy) * e]);
+    if (k < 1) rec.raf = requestAnimationFrame(step);
+    else {
+      rec.raf = 0;
+      done?.();
+    }
+  };
+  rec.marker.setLngLat([fx, fy]);
+  rec.raf = requestAnimationFrame(step);
+}
+
+const pop = (btn, from, delay = 0) =>
+  btn.animate(
+    [{ opacity: 0, transform: `scale(${from})` }, { opacity: 1, transform: 'scale(1)' }],
+    { duration: 300, delay, easing: 'cubic-bezier(.2,.9,.25,1.15)', fill: 'backwards' },
+  );
+const vanish = (btn, ms) => btn.animate([{ opacity: 1 }, { opacity: 0, transform: 'scale(.85)' }], { duration: ms, easing: 'ease-in', fill: 'forwards' });
+
+function render() {
+  if (!state.ready || !state.index) return;
+  const zoom = Math.min(17, Math.round(map.getZoom()));
+  const features = state.index.getClusters(queryBox(), zoom);
+  const dir = lastZoom === null ? 0 : Math.sign(zoom - lastZoom);
+  lastZoom = zoom;
+
+  const next = new Map();
+  for (const f of features) next.set(f.properties.cluster ? `c${f.properties.cluster_id}` : `p${f.properties.id}`, f);
+  const nextOwner = new Map();
+  for (const [key, f] of next) for (const id of leavesOf(f)) nextOwner.set(id, key);
+
+  // Leaving: merge into the stack that now holds them, or step aside for the children that replace them.
+  const departed = new Map();
+  const departedOwner = new Map();
+  for (const [key, rec] of live) {
+    if (next.has(key)) continue;
+    live.delete(key);
+    cancelAnimationFrame(rec.raf);
+    departed.set(key, rec.marker.getLngLat().toArray());
+    for (const id of rec.leaves) departedOwner.set(id, key);
+    const into = dir < 0 ? next.get(nextOwner.get(rec.leaves[0])) : null;
+    if (calm() || dir === 0) rec.marker.remove();
+    else if (into) {
+      rec.el.style.zIndex = '1';
+      slide(rec, rec.marker.getLngLat().toArray(), into.geometry.coordinates, 340, () => rec.marker.remove());
+      vanish(rec.btn, 340);
+    } else vanish(rec.btn, 160).finished.then(() => rec.marker.remove());
+  }
+
+  // Arriving: children spread out from the stack they came from.
+  let order = 0;
+  for (const [key, f] of next) {
+    if (live.has(key)) continue;
+    const leaves = leavesOf(f);
+    const rec = makeMarker(key, f, leaves);
+    live.set(key, rec);
+    if (calm()) continue;
+    const parent = dir > 0 ? departed.get(departedOwner.get(leaves[0])) : null;
+    if (parent) {
+      slide(rec, parent, rec.at, 420);
+      pop(rec.btn, 0.75);
+    } else if (firstReveal) pop(rec.btn, 0.4, Math.min(order++ * 45, 700));
+    else pop(rec.btn, dir < 0 ? 0.85 : 0.6);
+  }
+  firstReveal = false;
+}
+
+let queued = false;
+function scheduleRender() {
+  if (queued) return;
+  queued = true;
+  requestAnimationFrame(() => {
+    queued = false;
+    render();
+  });
+}
+map.on('move', scheduleRender);
+map.on('moveend', render);
+
+function openStack(feature, leaves, trigger) {
+  if (leaves.length === 1) {
+    const p = state.byId.get(leaves[0]);
+    const same = state.photos.filter((q) => placeKey(q) === placeKey(p)).map((q) => q.id);
+    return openViewer(same, p.id, trigger);
+  }
+  const expansion = state.index.getClusterExpansionZoom(feature.properties.cluster_id);
+  if (spreadMeters(leaves) < 150 || expansion > 17 || map.getZoom() >= 16.5) return openSheet(leaves, trigger);
+  const cam = map.cameraForBounds(boundsOf(leaves), { padding: viewPadding(), maxZoom: 17 });
+  map.flyTo({
+    center: cam?.center ?? feature.geometry.coordinates,
+    zoom: Math.min(17, Math.max(expansion + 0.25, cam?.zoom ?? 0)),
+    duration: calm() ? 0 : 1000,
+    curve: 1.3,
+    essential: true,
+  });
+}
+
+function showEverything({ duration = 1400 } = {}) {
+  if (!state.photos.length) return;
+  const opts = { padding: viewPadding(), duration: calm() ? 0 : duration, essential: true };
+  if (state.photos.length === 1 || spreadMeters(state.photos.map((p) => p.id)) < 200) {
+    const p = state.photos[0];
+    map.flyTo({ ...opts, center: [p.lng, p.lat], zoom: 13 });
+  } else {
+    map.fitBounds(boundsOf(state.photos.map((p) => p.id)), { ...opts, maxZoom: 13, curve: 1.25 });
+  }
+}
+
+/* --------------------------------------------------------------- sheet -- */
+
+let sheetTrigger = null;
+function openSheet(ids, trigger) {
+  sheetTrigger = trigger || null;
+  const photos = ids.map((id) => state.byId.get(id)).sort(oldestFirst);
+  const { photo: where, places } = mainPlace(ids);
+  state.sheet = ids;
+
+  $('#sheet-title').textContent = where.place || 'Somewhere';
+  const years = unique(photos.filter((p) => p.t).map((p) => p.t.slice(0, 4)));
+  const span = years.length > 1 ? `${years[0]} to ${years[years.length - 1]}` : years[0] ? `in ${years[0]}` : '';
+  const sub = [regionLine(where), places > 1 ? `and ${plural(places - 1, 'place')} nearby` : ''].filter(Boolean).join(' ');
+  $('#sheet-sub').textContent = sub;
+  $('#sheet-meta').textContent = [plural(photos.length, 'photo'), span].filter(Boolean).join(' ');
+
+  const body = $('#sheet-days');
+  body.replaceChildren();
+  const days = new Map();
+  for (const p of photos) {
+    const key = p.t ? p.t.slice(0, 10) : 'unknown';
+    if (!days.has(key)) days.set(key, []);
+    days.get(key).push(p);
+  }
+  const order = photos.map((p) => p.id);
+  for (const group of days.values()) {
+    const section = document.createElement('section');
+    section.className = 'day';
+    const h = document.createElement('h3');
+    h.textContent = dayLabel(group[0]);
+    const grid = document.createElement('div');
+    grid.className = 'day-grid';
+    for (const p of group) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'tile';
+      b.setAttribute('aria-label', `Open photo from ${dayLabel(p)}`);
+      const img = document.createElement('img');
+      img.alt = '';
+      img.loading = 'lazy';
+      b.append(img);
+      setThumb(img, p.id);
+      b.addEventListener('click', () => openViewer(order, p.id, b));
+      grid.append(b);
+    }
+    section.append(h, grid);
+    body.append(section);
+  }
+  const sheet = $('#sheet');
+  sheet.scrollTop = 0;
+  $('.sheet-scroll').scrollTop = 0;
+  sheet.inert = false;
+  sheet.classList.add('is-open');
+  document.body.classList.add('has-sheet');
+  requestAnimationFrame(() => $('#sheet-close').focus({ preventScroll: true }));
+}
+
+function closeSheet() {
+  if (!state.sheet) return;
+  state.sheet = null;
+  const sheet = $('#sheet');
+  sheet.classList.remove('is-open');
+  sheet.inert = true;
+  document.body.classList.remove('has-sheet');
+  sheetTrigger?.isConnected && sheetTrigger.focus({ preventScroll: true });
+}
+
+$('#sheet-close').addEventListener('click', closeSheet);
+map.on('click', closeSheet);
+
+/* -------------------------------------------------------------- viewer -- */
+
+const viewer = { ids: [], i: 0, trigger: null };
+
+function openViewer(ids, id, trigger) {
+  viewer.ids = ids;
+  viewer.i = Math.max(0, ids.indexOf(id));
+  viewer.trigger = trigger || null;
+  const v = $('#viewer');
+  v.inert = false;
+  v.classList.add('is-open');
+  v.classList.toggle('is-single', ids.length < 2);
+  document.body.classList.add('is-viewing');
+  showPhoto();
+  requestAnimationFrame(() => $('#viewer-close').focus({ preventScroll: true }));
+}
+
+function closeViewer() {
+  const v = $('#viewer');
+  if (!v.classList.contains('is-open')) return;
+  v.classList.remove('is-open');
+  v.inert = true;
+  document.body.classList.remove('is-viewing');
+  viewer.trigger?.isConnected && viewer.trigger.focus({ preventScroll: true });
+}
+
+function showPhoto() {
+  const id = viewer.ids[viewer.i];
+  const p = state.byId.get(id);
+  const frame = $('#viewer-frame');
+  frame.style.setProperty('--ar', `${p.w || 4} / ${p.h || 3}`);
+  const ph = $('#viewer-ph');
+  ph.classList.remove('is-in');
+  setThumb(ph, id);
+  const full = $('#viewer-img');
+  full.classList.remove('is-in');
+  full.removeAttribute('src');
+  fullURL(id).then((url) => {
+    if (viewer.ids[viewer.i] !== id) return;
+    full.onload = () => full.classList.add('is-in');
+    full.src = url;
+  });
+  full.alt = `Photo from ${fullPlace(p)}, ${dayLabel(p)}`;
+  $('#viewer-date').textContent = dayLabel(p);
+  $('#viewer-place').textContent = p.caption ? `${p.caption} — ${fullPlace(p)}` : fullPlace(p);
+  $('#viewer-count').textContent = viewer.ids.length > 1 ? `${viewer.i + 1} of ${viewer.ids.length}` : '';
+  for (const near of [viewer.i + 1, viewer.i - 1]) {
+    const nid = viewer.ids[(near + viewer.ids.length) % viewer.ids.length];
+    if (nid && nid !== id) fullURL(nid);
+  }
+}
+
+function step(delta) {
+  if (viewer.ids.length < 2) return;
+  viewer.i = (viewer.i + delta + viewer.ids.length) % viewer.ids.length;
+  showPhoto();
+}
+
+$('#viewer-close').addEventListener('click', closeViewer);
+$('#viewer-prev').addEventListener('click', () => step(-1));
+$('#viewer-next').addEventListener('click', () => step(1));
+$('#viewer').addEventListener('click', (ev) => {
+  if (ev.target.id === 'viewer' || ev.target.classList.contains('viewer-stage')) closeViewer();
+});
+
+let swipe = null;
+$('#viewer-frame').addEventListener('pointerdown', (ev) => (swipe = { x: ev.clientX, y: ev.clientY }));
+$('#viewer-frame').addEventListener('pointerup', (ev) => {
+  if (!swipe) return;
+  const dx = ev.clientX - swipe.x;
+  const dy = ev.clientY - swipe.y;
+  swipe = null;
+  if (Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy) * 1.3) step(dx < 0 ? 1 : -1);
+  else if (dy > 90 && Math.abs(dy) > Math.abs(dx) * 1.3) closeViewer();
+});
+
+document.addEventListener('keydown', (ev) => {
+  const viewing = $('#viewer').classList.contains('is-open');
+  if (ev.key === 'Escape') {
+    if (viewing) closeViewer();
+    else closeSheet();
+  } else if (viewing && ev.key === 'ArrowRight') step(1);
+  else if (viewing && ev.key === 'ArrowLeft') step(-1);
+});
+
+/* -------------------------------------------------------------- tools -- */
+
+$('#btn-zoom-in').addEventListener('click', () => map.zoomIn({ duration: calm() ? 0 : 300 }));
+$('#btn-zoom-out').addEventListener('click', () => map.zoomOut({ duration: calm() ? 0 : 300 }));
+$('#btn-all').addEventListener('click', () => {
+  closeSheet();
+  showEverything();
+});
+$('#btn-lock').addEventListener('click', () => {
+  forget();
+  location.reload();
+});
+
+/* --------------------------------------------------------------- lock -- */
+
+function remember(lock, keyB64) {
+  try {
+    localStorage.setItem(REMEMBER, JSON.stringify({ salt: lock.salt, key: keyB64 }));
+  } catch {}
+}
+function recall() {
+  try {
+    return JSON.parse(localStorage.getItem(REMEMBER) || 'null');
+  } catch {
+    return null;
+  }
+}
+function forget() {
+  try {
+    localStorage.removeItem(REMEMBER);
+  } catch {}
+}
+
+function describe(photos) {
+  if (!photos.length) return 'No photos yet.';
+  const places = new Set(photos.map(placeKey)).size;
+  const first = photos.find((p) => p.t);
+  const since = first ? `, since ${monthFmt.format(parseTime(first.t))}` : '';
+  return `${plural(photos.length, 'photo')} across ${plural(places, 'place')}${since}`;
+}
+
+async function begin(key, manifest, { quick = false } = {}) {
+  state.key = key;
+  state.photos = (manifest.photos || []).filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lng)).sort(oldestFirst);
+  state.byId = new Map(state.photos.map((p) => [p.id, p]));
+  state.index = new window.Supercluster({ radius: 60, maxZoom: 16, minPoints: 2 });
+  state.index.load(
+    state.photos.map((p) => ({ type: 'Feature', geometry: { type: 'Point', coordinates: [p.lng, p.lat] }, properties: { id: p.id } })),
+  );
+
+  const title = manifest.title || DEFAULT_TITLE;
+  document.title = title;
+  $('#title').textContent = title;
+  $('#summary').textContent = describe(state.photos);
+  // warm the thumbnails of the first stacks while the map flies
+  state.photos.slice(-12).forEach((p) => thumbURL(p.id));
+
+  document.body.classList.add('is-open');
+  $('#lock').inert = true;
+  document.querySelector('.maplibregl-ctrl-attrib')?.classList.remove('maplibregl-compact-show');
+  await mapLoaded;
+
+  const reveal = () => {
+    if (state.ready) return;
+    state.ready = true;
+    render();
+  };
+  if (calm() || !state.photos.length) {
+    showEverything({ duration: 0 });
+    reveal();
+    return;
+  }
+  map.once('moveend', reveal);
+  setTimeout(reveal, quick ? 2200 : 3400);
+  showEverything({ duration: quick ? 1700 : 2800 });
+}
+
+function showForm() {
+  document.body.classList.add('is-asking');
+  if (!narrow.matches) $('#pass').focus();
+}
+
+function lockMessage(err) {
+  if (err?.code === 'wrong') return 'That passphrase didn’t unlock it. Check it and try again.';
+  if (err?.code === 'empty') return 'No photos have been added yet.';
+  return 'The photos couldn’t load. Check your connection and try again.';
+}
+
+$('#lock-form').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const pass = $('#pass').value;
+  if (!pass.trim()) return;
+  const button = $('#unlock');
+  const error = $('#lock-error');
+  button.disabled = true;
+  button.textContent = 'Unlocking…';
+  error.textContent = '';
+  try {
+    const lock = await vault.readLock();
+    const key = await vault.keyFromPassphrase(pass, lock);
+    const manifest = await vault.readManifest(key);
+    if ($('#remember').checked) remember(lock, await vault.exportKey(key));
+    $('#pass').value = '';
+    await begin(key, manifest);
+  } catch (err) {
+    console.error(err);
+    error.textContent = lockMessage(err);
+    button.disabled = false;
+    button.textContent = 'Unlock';
+    $('#pass').select();
+  }
+});
+
+(async function boot() {
+  const saved = recall();
+  if (saved) {
+    try {
+      const lock = await vault.readLock();
+      if (lock.salt === saved.salt) {
+        const key = await vault.importKey(saved.key);
+        const manifest = await vault.readManifest(key);
+        return begin(key, manifest, { quick: true });
+      }
+    } catch (err) {
+      if (err?.code === 'network') {
+        showForm();
+        $('#lock-error').textContent = lockMessage(err);
+        return;
+      }
+    }
+    forget();
+  }
+  showForm();
+})();

@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="robots" content="noindex, nofollow, noarchive">
+  <meta name="referrer" content="no-referrer">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#E8ECEA" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#1B2233" media="(prefers-color-scheme: dark)">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <title>Our map</title>
+  <link rel="icon" href="assets/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="assets/icon-180.png">
+  <link rel="preload" href="fonts/newsreader-latin-opsz-italic.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="fonts/hanken-grotesk-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="modulepreload" href="vendor/maplibre-gl.js">
+  <link rel="stylesheet" href="vendor/maplibre-gl.css">
+  <link rel="stylesheet" href="assets/style.css">
+  <script src="vendor/supercluster.min.js" defer></script>
+</head>
+<body>
+  <div id="map" role="region" aria-label="Map"></div>
+  <div class="scrim" aria-hidden="true"></div>
+
+  <header class="masthead">
+    <h1 id="title"></h1>
+    <p id="summary"></p>
+  </header>
+
+  <div class="tools tools-top">
+    <button type="button" class="tool" id="btn-lock" aria-label="Lock" title="Lock">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5.5" y="10.5" width="13" height="9.5" rx="2"/><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5"/></svg>
+    </button>
+  </div>
+
+  <div class="tools tools-bottom">
+    <button type="button" class="tool" id="btn-all" aria-label="Show every place" title="Show every place">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 9V4.5H9M15 4.5h4.5V9M19.5 15v4.5H15M9 19.5H4.5V15"/></svg>
+    </button>
+    <div class="tool-pair">
+      <button type="button" class="tool" id="btn-zoom-in" aria-label="Zoom in" title="Zoom in">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6v12M6 12h12"/></svg>
+      </button>
+      <button type="button" class="tool" id="btn-zoom-out" aria-label="Zoom out" title="Zoom out">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 12h12"/></svg>
+      </button>
+    </div>
+  </div>
+
+  <aside id="sheet" class="sheet" aria-labelledby="sheet-title" inert>
+    <div class="sheet-scroll">
+      <header class="sheet-head">
+        <div>
+          <h2 id="sheet-title"></h2>
+          <p id="sheet-sub" class="sheet-sub"></p>
+          <p id="sheet-meta" class="sheet-meta"></p>
+        </div>
+        <button type="button" class="close" id="sheet-close" aria-label="Close">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17"/></svg>
+        </button>
+      </header>
+      <div id="sheet-days"></div>
+    </div>
+  </aside>
+
+  <div id="viewer" class="viewer" role="dialog" aria-modal="true" aria-label="Photo" inert>
+    <p id="viewer-count" class="viewer-count"></p>
+    <button type="button" class="viewer-btn viewer-close" id="viewer-close" aria-label="Close photo">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17"/></svg>
+    </button>
+    <div class="viewer-stage">
+      <figure class="viewer-figure">
+        <div class="viewer-frame" id="viewer-frame">
+          <div class="viewer-photo">
+            <img id="viewer-ph" class="viewer-ph" alt="">
+            <img id="viewer-img" class="viewer-img" alt="">
+          </div>
+        </div>
+        <figcaption>
+          <span id="viewer-date" class="viewer-date"></span>
+          <span id="viewer-place" class="viewer-place"></span>
+        </figcaption>
+      </figure>
+    </div>
+    <button type="button" class="viewer-btn viewer-prev" id="viewer-prev" aria-label="Previous photo">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 6l-6 6 6 6"/></svg>
+    </button>
+    <button type="button" class="viewer-btn viewer-next" id="viewer-next" aria-label="Next photo">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.5 6l6 6-6 6"/></svg>
+    </button>
+  </div>
+
+  <section id="lock" class="lock" aria-labelledby="lock-title">
+    <div class="lock-card">
+      <div class="lock-prints" aria-hidden="true"><span></span><span></span><span></span></div>
+      <form id="lock-form" class="lock-form" autocomplete="on">
+        <h1 id="lock-title" class="lock-title">Just for the two of us</h1>
+        <input type="text" name="username" value="our-map" autocomplete="username" hidden>
+        <label for="pass" class="visually-hidden">Passphrase</label>
+        <input id="pass" name="password" type="password" placeholder="Passphrase"
+               autocomplete="current-password" autocapitalize="off" autocorrect="off" spellcheck="false" required>
+        <label class="remember"><input type="checkbox" id="remember" checked> Remember on this device</label>
+        <button type="submit" id="unlock" class="unlock">Unlock</button>
+        <p id="lock-error" class="lock-error" role="alert"></p>
+      </form>
+    </div>
+  </section>
+
+  <script type="module" src="assets/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,17 @@
+# Original photos never go in this repo: only the encrypted copies in data/.
+originals/
+incoming/
+*.zip
+*.heic
+*.HEIC
+*.jpg
+*.JPG
+*.jpeg
+*.JPEG
+*.png
+!assets/*.png
+*.mov
+*.MOV
+tools/overrides.json
+.DS_Store
+__pycache__/
