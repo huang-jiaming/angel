@@ -67,7 +67,10 @@ ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
 
 IMAGE_EXT = {".jpg", ".jpeg", ".heic", ".heif", ".png", ".webp", ".tif", ".tiff"}
-SKIP_EXT = {".mov", ".mp4", ".m4v", ".aae", ".xmp", ".json", ".ds_store"}
+VIDEO_EXT = {".mov", ".mp4", ".m4v"}
+SKIP_EXT = {".aae", ".xmp", ".json", ".ds_store"}
+VIDEO_LONG_EDGE = 1920
+VIDEO_PART = 16 * 1024 * 1024  # GitHub refuses files over 100 MB; the page uses the same size
 ITERATIONS = 600_000
 THUMB_PX = 256
 FULL_PX = 2000
@@ -382,6 +385,113 @@ def render(img: Image.Image) -> tuple[bytes, bytes, int, int]:
     return webp(thumb, 74), webp(full, 80), full.width, full.height
 
 
+# ---------------------------------------------------------------- videos ---
+# Same result as adding a video on the map page: 1080p H.264 (at most 30 fps), AAC sound,
+# no metadata, saved as encrypted 16 MB parts <id>.v0, .v1, ... Needs ffmpeg and ffprobe.
+
+import subprocess
+
+
+def have_ffmpeg() -> bool:
+    return bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+
+
+def probe(path: Path) -> dict:
+    out = subprocess.run(["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(path)],
+                         capture_output=True, text=True, check=True).stdout
+    return json.loads(out)
+
+
+def iso6709(text: str) -> tuple[float, float] | None:
+    m = re.match(r"\s*([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)", text)
+    if not m:
+        return None
+    lat, lng = float(m.group(1)), float(m.group(2))
+    if abs(lat) > 90 or abs(lng) > 180 or (lat == 0 and lng == 0):
+        return None
+    return lat, lng
+
+
+def video_meta(info: dict) -> tuple[tuple[float, float] | None, str | None]:
+    """iPhones keep a video's place and time in QuickTime tags, not EXIF."""
+    tags = {k.lower(): v for k, v in (info.get("format", {}).get("tags") or {}).items()}
+    gps = when = None
+    for k, v in tags.items():
+        if gps is None and ("iso6709" in k or k.endswith("location")):
+            gps = iso6709(v)
+        if when is None and "creationdate" in k:
+            m = re.match(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}", v)
+            when = m.group(0) if m else None
+    if when is None and tags.get("creation_time"):
+        m = re.match(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}", tags["creation_time"])
+        when = m.group(0) if m and not m.group(0).startswith("1970") else None  # UTC: close enough
+    return gps, when
+
+
+def quick_hash(path: Path) -> str:
+    """Same fingerprint the map page uses for videos: first and last 4 MB plus the size."""
+    n = 4 * 1024 * 1024
+    size = path.stat().st_size
+    with open(path, "rb") as f:
+        head = f.read(n)
+        f.seek(max(0, size - n))
+        tail = f.read(n)
+    return hashlib.sha256(head + tail + str(size).encode()).hexdigest()[:20]
+
+
+def shrink_video(src: Path, dst: Path, info: dict) -> None:
+    video = next(s for s in info["streams"] if s.get("codec_type") == "video")
+    chain = ["scale='if(gte(iw,ih),min(%d,iw),-2)':'if(gte(iw,ih),-2,min(%d,ih))':flags=lanczos" % (VIDEO_LONG_EDGE, VIDEO_LONG_EDGE)]
+    if video.get("color_transfer") in ("arib-std-b67", "smpte2084"):  # iPhone HDR: map to normal range
+        chain.append("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,"
+                     "zscale=t=bt709:m=bt709:r=tv")
+    chain.append("format=yuv420p")
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(src),
+           "-map", "0:v:0", "-map", "0:a:0?", "-vf", ",".join(chain),
+           "-c:v", "libx264", "-preset", "fast", "-profile:v", "high", "-crf", "23", "-maxrate", "4500k", "-bufsize", "9000k",
+           "-fpsmax", "30", "-c:a", "aac", "-b:a", "128k", "-ac", "2",
+           "-map_metadata", "-1", "-map_chapters", "-1", "-movflags", "+faststart", str(dst)]
+    subprocess.run(cmd, check=True)
+
+
+def poster_frame(path: Path, duration: float) -> Image.Image:
+    at = f"{min(0.5, duration / 3):.2f}"
+    png = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-ss", at, "-i", str(path), "-frames:v", "1",
+                          "-f", "image2pipe", "-c:v", "png", "-"], capture_output=True, check=True).stdout
+    img = Image.open(io.BytesIO(png))
+    img.load()
+    return img
+
+
+def add_video(vault: "Vault", path: Path, scratch: Path, fallback_gps=None) -> dict | str:
+    """Returns the new entry, or a reason it was skipped."""
+    info = probe(path)
+    if not any(s.get("codec_type") == "video" for s in info.get("streams", [])):
+        return "unreadable"
+    gps, when = video_meta(info)
+    gps = gps or fallback_gps
+    if gps is None:
+        return "nolocation"
+    out = scratch / f"{secrets.token_hex(6)}.mp4"
+    shrink_video(path, out, info)
+    shrunk = probe(out)
+    stream = next(s for s in shrunk["streams"] if s.get("codec_type") == "video")
+    duration = float(shrunk["format"].get("duration") or 0)
+    entry = {"id": secrets.token_hex(8), "name": path.name, "src": quick_hash(path), "t": when,
+             "lat": round(gps[0], 6), "lng": round(gps[1], 6)}
+    data = out.read_bytes()
+    parts = [data[i:i + VIDEO_PART] for i in range(0, len(data), VIDEO_PART)]
+    for i, part in enumerate(parts):
+        vault.put(f"{entry['id']}.v{i}", part)
+    thumb, full, w, h = render(poster_frame(out, duration))
+    vault.put(f"{entry['id']}.t", thumb)
+    vault.put(f"{entry['id']}.f", full)
+    entry.update({"w": int(stream["width"]), "h": int(stream["height"]), "kind": "video",
+                  "dur": round(duration, 1), "parts": len(parts), "size": len(data)})
+    out.unlink(missing_ok=True)
+    return entry
+
+
 # -------------------------------------------------------------- commands ---
 
 def load_overrides(path: str | None) -> dict:
@@ -422,8 +532,44 @@ def cmd_add(args) -> None:
         for path in iter_sources(args.sources, Path(scratch)):
             ext = path.suffix.lower()
             if ext in SKIP_EXT or path.name.lower() == ".ds_store":
-                if ext in {".mov", ".mp4", ".m4v"}:
-                    skipped.append(f"{path.name} (video: add videos from the map page)")
+                continue
+            if ext in VIDEO_EXT:
+                if not have_ffmpeg():
+                    skipped.append(f"{path.name} (video: needs ffmpeg, or add it on the map page)")
+                    continue
+                ov = override_for(overrides, path.name)
+                if ov.get("skip"):
+                    skipped.append(f"{path.name} (skipped by overrides)")
+                    continue
+                digest = quick_hash(path)
+                if digest in known_hash:
+                    duplicates.append(path.name)
+                    continue
+                print(f"  shrinking {path.name} ({path.stat().st_size / 1e6:.0f} MB) ...", flush=True)
+                fallback = (float(ov["lat"]), float(ov["lng"])) if "lat" in ov and "lng" in ov else None
+                try:
+                    entry = add_video(vault, path, Path(scratch), fallback)
+                except Exception as e:  # noqa: BLE001
+                    failed.append(f"{path.name} ({e.__class__.__name__})")
+                    continue
+                if entry == "nolocation":
+                    no_location.append(path.name)
+                    continue
+                if entry == "unreadable":
+                    failed.append(f"{path.name} (no video in it)")
+                    continue
+                apply_override(entry, ov)
+                moment = (path.name.lower(), entry["t"])
+                if entry["t"] and moment in known_moment:
+                    for f in vault.photos_dir.glob(f"{entry['id']}.*"):
+                        f.unlink()
+                    duplicates.append(path.name)
+                    continue
+                known_hash.add(entry["src"])
+                if entry["t"]:
+                    known_moment.add(moment)
+                photos.append(entry)
+                added.append(entry)
                 continue
             if ext not in IMAGE_EXT:
                 skipped.append(f"{path.name} (not a photo)")
