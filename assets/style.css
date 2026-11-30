@@ -35,6 +35,7 @@
   --on-accent: #FDFDFA;
   --shade: 22 31 52;
   --danger: #9A3A36;
+  --film: #161C2B;
   --space: radial-gradient(120% 85% at 50% 42%, #E4E9EA 0%, #CBD5DB 100%);
 
   --serif: "Newsreader", "Iowan Old Style", Georgia, "Songti SC", serif;
@@ -59,6 +60,7 @@
     --on-accent: #1B2233;
     --shade: 0 0 0;
     --danger: #F0A7A0;
+    --film: #0B0F19;
     --space: radial-gradient(120% 85% at 50% 42%, #18203A 0%, #0B101C 100%);
     color-scheme: dark;
   }
@@ -188,12 +190,54 @@ body.has-sheet .tools-bottom { opacity: 0; pointer-events: none; transition-dela
 .stack:focus-visible .print:not(.under) { outline: 2px solid var(--accent); outline-offset: 3px; }
 .pin:hover { z-index: 2000 !important; }
 
-/* a small play mark on video prints */
+/* Videos are film, photos are paper: a dark frame, a play mark in the middle,
+   the length written along the bottom edge. */
+.stack.is-clip { --foot: 14px; }
+.print.is-video { background: var(--film); }
+.print.is-video .count { color: #EEF0F5; font-size: 9.5px; letter-spacing: .03em; }
 .print.is-video::after, .tile.is-video::after {
-  content: ""; position: absolute; width: 14px; height: 14px; border-radius: 50%;
-  background: rgb(14 19 32 / .62) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M9 6.5v11l9-5.5z' fill='white'/%3E%3C/svg%3E") center / 10px no-repeat;
+  content: ""; position: absolute; border-radius: 50%;
+  background: rgb(14 19 32 / .55) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M9 6.5v11l9-5.5z' fill='white'/%3E%3C/svg%3E") 55% 50% / 62% no-repeat;
 }
-.print.is-video::after { right: calc(var(--pad) + 3px); bottom: calc(var(--foot) + 3px); }
+.print.is-video::after {
+  width: 18px; height: 18px; left: 50%; margin-left: -9px;
+  top: calc(var(--pad) + (var(--w) - 2 * var(--pad)) / 2 - 9px);
+}
+.under.is-video::after { display: none; }
+@media (prefers-color-scheme: dark) {
+  .print.is-video { box-shadow: 0 0 0 1px rgb(255 255 255 / .22), 0 4px 12px -3px rgb(0 0 0 / .5); }
+}
+/* how many videos a mixed stack holds */
+.vtag {
+  position: absolute; z-index: 2; top: -8px; right: -10px;
+  display: inline-flex; align-items: center; gap: 3px; height: 17px; padding: 0 6px 0 5px; border-radius: 9px;
+  background: var(--film); color: #EEF0F5; font: 650 10.5px/1 var(--sans); font-variant-numeric: tabular-nums;
+  box-shadow: 0 0 0 1.5px var(--paper), 0 2px 6px rgb(var(--shade) / .3);
+}
+.vtag svg { width: 8px; height: 8px; fill: currentColor; stroke: none; }
+
+/* photos, videos or both */
+.kinds {
+  position: fixed; z-index: 4; left: 50%; transform: translateX(-50%);
+  bottom: max(26px, calc(env(safe-area-inset-bottom) + 12px));
+  display: flex; gap: 2px; padding: 3px; border-radius: 22px;
+  background: var(--surface); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+  box-shadow: 0 0 0 1px var(--line), 0 6px 18px -8px rgb(var(--shade) / .35);
+  opacity: 0; pointer-events: none; transition: opacity .6s ease .8s;
+}
+.kinds[hidden] { display: none; }
+body.is-open .kinds { opacity: 1; pointer-events: auto; }
+body.has-sheet .kinds { opacity: 0; pointer-events: none; transition-delay: 0s; }
+@media (min-width: 721px) { body.has-sheet .kinds { opacity: 1; pointer-events: auto; left: calc(50% - 210px); } }
+.kinds button {
+  display: inline-flex; align-items: center; gap: 6px; height: 38px; padding: 0 14px; border: 0; border-radius: 19px;
+  background: transparent; color: var(--ink); font: 600 14px/1 var(--sans); cursor: pointer; white-space: nowrap;
+}
+.kinds button span { color: var(--muted); font-weight: 500; font-variant-numeric: tabular-nums; }
+.kinds button svg { width: 9px; height: 9px; fill: currentColor; stroke: none; }
+.kinds button[aria-checked="true"] { background: var(--accent); color: var(--on-accent); }
+.kinds button[aria-checked="true"] span { color: inherit; opacity: .75; }
+@media (max-width: 420px) { .kinds button { padding: 0 11px; font-size: 13.5px; } }
 
 /* ---------------------------------------------------------------- sheet -- */
 
@@ -236,7 +280,7 @@ body.has-sheet .tools-bottom { opacity: 0; pointer-events: none; transition-dela
 .tile img.is-in { opacity: 1; }
 .tile:hover img { transform: scale(1.04); }
 .tile { position: relative; }
-.tile.is-video::after { left: 7px; bottom: 7px; width: 20px; height: 20px; background-size: 13px; }
+.tile.is-video::after { left: 50%; top: 50%; width: 30px; height: 30px; margin: -15px 0 0 -15px; }
 .tile-length { position: absolute; right: 7px; bottom: 7px; padding: 2px 6px; border-radius: 6px;
   background: rgb(14 19 32 / .62); color: #fff; font: 600 11.5px/1.3 var(--sans); font-variant-numeric: tabular-nums; }
 

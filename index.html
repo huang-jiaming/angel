@@ -39,6 +39,14 @@
     </button>
   </div>
 
+  <div id="kinds" class="kinds" role="radiogroup" aria-label="Show on the map" hidden>
+    <button type="button" role="radio" data-kind="all" aria-checked="true">All</button>
+    <button type="button" role="radio" data-kind="photo" aria-checked="false">Photos <span id="kind-photo-n"></span></button>
+    <button type="button" role="radio" data-kind="video" aria-checked="false">
+      <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M2.5 1.5v7l6-3.5z"/></svg>Videos <span id="kind-video-n"></span>
+    </button>
+  </div>
+
   <div class="tools tools-bottom">
     <button type="button" class="tool" id="btn-all" aria-label="Show every place" title="Show every place">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 9V4.5H9M15 4.5h4.5V9M19.5 15v4.5H15M9 19.5H4.5V15"/></svg>

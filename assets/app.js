@@ -61,6 +61,8 @@ function parseTime(t) {
 const dayFmt = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
 const monthFmt = new Intl.DateTimeFormat('en-GB', { month: 'long', year: 'numeric' });
 const dayLabel = (p) => (p.t ? dayFmt.format(parseTime(p.t)) : 'Date unknown');
+const whatCount = (n, videos) =>
+  videos === n ? plural(n, 'video') : videos ? `${plural(n - videos, 'photo')} and ${plural(videos, 'video')}` : plural(n, 'photo');
 const clock = (sec = 0) => `${Math.floor(sec / 60)}:${String(Math.round(sec % 60)).padStart(2, '0')}`;
 const plural = (n, one, many = `${one}s`) => `${n.toLocaleString('en')} ${n === 1 ? one : many}`;
 const unique = (list) => list.filter((v, i) => v && list.indexOf(v) === i);
@@ -229,13 +231,14 @@ function makeMarker(key, feature, leaves) {
 
   const btn = document.createElement('button');
   btn.type = 'button';
-  btn.className = n > 1 ? 'stack is-many' : 'stack';
-  btn.style.setProperty('--w', `${printWidth(n)}px`);
   const lead = state.byId.get(leaves[0]);
+  const videos = leaves.filter((id) => state.byId.get(id)?.kind === 'video').length;
+  btn.className = n > 1 ? 'stack is-many' : lead.kind === 'video' ? 'stack is-clip' : 'stack';
+  btn.style.setProperty('--w', `${printWidth(n)}px`);
   const { photo: where } = mainPlace(leaves);
   btn.setAttribute(
     'aria-label',
-    n > 1 ? `${plural(n, 'photo')} around ${where.place}` : `${lead.kind === 'video' ? 'Video' : 'Photo'} from ${lead.place}, ${dayLabel(lead)}`,
+    n > 1 ? `${whatCount(n, videos)} around ${where.place}` : `${lead.kind === 'video' ? `Video, ${clock(lead.dur)},` : 'Photo'} from ${lead.place}, ${dayLabel(lead)}`,
   );
 
   for (let layer = Math.min(n, 3) - 1; layer >= 0; layer--) {
@@ -248,14 +251,22 @@ function makeMarker(key, feature, leaves) {
     img.draggable = false;
     print.append(img);
     setThumb(img, leaves[layer]);
-    if (layer === 0 && state.byId.get(leaves[0])?.kind === 'video') print.classList.add('is-video');
-    if (layer === 0 && n > 1) {
+    if (state.byId.get(leaves[layer])?.kind === 'video') print.classList.add('is-video');
+    if (layer === 0 && (n > 1 || lead.kind === 'video')) {
       const count = document.createElement('span');
       count.className = 'count';
-      count.textContent = n.toLocaleString('en');
+      count.textContent = n > 1 ? n.toLocaleString('en') : clock(lead.dur);
       print.append(count);
     }
     btn.append(print);
+  }
+  if (n > 1 && videos && videos < n) {
+    const tag = document.createElement('span');
+    tag.className = 'vtag';
+    tag.setAttribute('aria-hidden', 'true');
+    tag.innerHTML = '<svg viewBox="0 0 10 10"><path d="M2.5 1.5v7l6-3.5z"/></svg>';
+    tag.append(String(videos));
+    btn.append(tag);
   }
   el.append(btn);
   btn.addEventListener('click', (ev) => {
@@ -403,7 +414,7 @@ function openSheet(ids, trigger) {
   const span = years.length > 1 ? `${years[0]} to ${years[years.length - 1]}` : years[0] ? `in ${years[0]}` : '';
   const sub = [regionLine(where), places > 1 ? `and ${plural(places - 1, 'place')} nearby` : ''].filter(Boolean).join(' ');
   $('#sheet-sub').textContent = sub;
-  $('#sheet-meta').textContent = [plural(photos.length, 'photo'), span].filter(Boolean).join(' ');
+  $('#sheet-meta').textContent = [whatCount(photos.length, photos.filter((p) => p.kind === 'video').length), span].filter(Boolean).join(' ');
 
   const body = $('#sheet-days');
   body.replaceChildren();
@@ -812,7 +823,7 @@ async function addFiles(files) {
   const view = progressView();
   openAdder(view);
   panel.classList.add('is-busy');
-  const before = new Set(state.photos.map((p) => p.id));
+  const before = new Set(state.all.map((p) => p.id));
   let result;
   let failure = null;
   try {
@@ -846,7 +857,7 @@ async function addFiles(files) {
     return;
   }
   openAdder(doneView(result, failure));
-  const fresh = state.photos.filter((p) => !before.has(p.id)).map((p) => p.id);
+  const fresh = state.all.filter((p) => !before.has(p.id)).map((p) => p.id);
   if (fresh.length) {
     const opts = { padding: viewPadding(), duration: calm() ? 0 : 1400, essential: true, maxZoom: 13 };
     if (fresh.length === 1 || spreadMeters(fresh) < 200) {
@@ -905,8 +916,23 @@ function describe(photos) {
 }
 
 function setPhotos(list) {
-  state.photos = list.filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lng)).sort(oldestFirst);
-  state.byId = new Map(state.photos.map((p) => [p.id, p]));
+  state.all = list.filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lng)).sort(oldestFirst);
+  state.byId = new Map(state.all.map((p) => [p.id, p]));
+  $('#summary').textContent = describe(state.all);
+  const videos = state.all.filter((p) => p.kind === 'video').length;
+  const kinds = $('#kinds');
+  kinds.hidden = !(videos && videos < state.all.length); // only when there are both
+  $('#kind-photo-n').textContent = (state.all.length - videos).toLocaleString('en');
+  $('#kind-video-n').textContent = videos.toLocaleString('en');
+  if (kinds.hidden) state.kind = 'all';
+  showKind(state.kind || 'all');
+}
+
+// Which kinds are on the map: 'all', 'photo' or 'video'.
+function showKind(kind) {
+  state.kind = kind;
+  for (const b of document.querySelectorAll('#kinds button')) b.setAttribute('aria-checked', String(b.dataset.kind === kind));
+  state.photos = kind === 'all' ? state.all : state.all.filter((p) => (p.kind === 'video') === (kind === 'video'));
   state.index = new window.Supercluster({ radius: 60, maxZoom: 18, minPoints: 2 }); // grouped up to full zoom, so prints never pile up
   state.index.load(
     state.photos.map((p) => ({ type: 'Feature', geometry: { type: 'Point', coordinates: [p.lng, p.lat] }, properties: { id: p.id } })),
@@ -918,8 +944,15 @@ function setPhotos(list) {
   }
   live.clear();
   lastZoom = null;
-  $('#summary').textContent = describe(state.photos);
   render();
+}
+
+for (const b of document.querySelectorAll('#kinds button')) {
+  b.addEventListener('click', () => {
+    if (state.kind === b.dataset.kind) return;
+    closeSheet();
+    showKind(b.dataset.kind);
+  });
 }
 
 async function begin(key, manifest, { quick = false } = {}) {
@@ -932,7 +965,7 @@ async function begin(key, manifest, { quick = false } = {}) {
   document.title = title;
   $('#title').textContent = title;
   // warm the thumbnails of the first stacks while the map flies
-  state.photos.slice(-12).forEach((p) => thumbURL(p.id));
+  state.all.slice(-12).forEach((p) => thumbURL(p.id));
 
   document.body.classList.add('is-open');
   $('#lock').inert = true;
