@@ -523,7 +523,7 @@ def cmd_add(args) -> None:
     known_hash = {p.get("src") for p in photos}
     # the same photo exported twice keeps its file name and capture time;
     # two shots taken in the same second have different names, so both stay
-    known_moment = {(p.get("name", "").lower(), p["t"]) for p in photos if p.get("t")}
+    known_moment = {(Path(p.get("name", "")).stem.lower(), p["t"]) for p in photos if p.get("t")}
 
     added, no_location, duplicates, skipped, failed = [], [], [], [], []
     pending = []  # entries needing a place name
@@ -559,7 +559,7 @@ def cmd_add(args) -> None:
                     failed.append(f"{path.name} (no video in it)")
                     continue
                 apply_override(entry, ov)
-                moment = (path.name.lower(), entry["t"])
+                moment = (path.stem.lower(), entry["t"])
                 if entry["t"] and moment in known_moment:
                     for f in vault.photos_dir.glob(f"{entry['id']}.*"):
                         f.unlink()
@@ -608,7 +608,7 @@ def cmd_add(args) -> None:
             if "lat" not in entry:
                 no_location.append(path.name)
                 continue
-            moment = (Path(path.name).name.lower(), entry["t"])
+            moment = (path.stem.lower(), entry["t"])
             if entry["t"] and moment in known_moment:
                 duplicates.append(path.name)
                 continue

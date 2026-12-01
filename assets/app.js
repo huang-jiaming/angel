@@ -773,9 +773,10 @@ function progressView() {
 }
 
 function failureMessage(err) {
-  if (err?.code === 'network') return 'The connection to GitHub dropped. Photos saved so far are safe; choose the rest again to finish.';
+  if (err?.code === 'network') return 'The connection to GitHub kept dropping, even after several tries. Photos saved so far are safe; choose the rest again on a steadier connection (Wi-Fi helps).';
   if (err?.code === 'busy') return 'Someone else was saving at the same moment. Wait a minute, then choose the rest again.';
-  return `GitHub had a problem saving${err?.status ? ` (error ${err.status})` : ''}. Photos saved so far are safe; try the rest again in a minute.`;
+  const why = err?.message?.split(': ').slice(1).join(': ');
+  return `GitHub had a problem saving${err?.status ? ` (error ${err.status}${why ? `: ${why}` : ''})` : ''}. Photos saved so far are safe; try the rest again in a minute.`;
 }
 
 function doneView(result, err) {

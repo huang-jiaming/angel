@@ -58,12 +58,12 @@ async function paceWrite() {
   if (wait) await sleep(wait);
 }
 
-function pauseFor(res, attempt) {
+function pauseFor(res, pauses) {
   const after = Number(res.headers.get('retry-after'));
   if (after > 0) return after;
   const reset = Number(res.headers.get('x-ratelimit-reset'));
   if (res.headers.get('x-ratelimit-remaining') === '0' && reset) return Math.max(1, Math.ceil(reset - Date.now() / 1000) + 1);
-  return Math.min(300, 60 * 2 ** Math.min(attempt, 2));
+  return Math.min(300, 45 * 2 ** pauses); // 45 s, 90 s, 3 min, then 5 min
 }
 
 export class Repo {
@@ -75,7 +75,11 @@ export class Repo {
 
   async call(method, path, body, accept) {
     const payload = body ? JSON.stringify(body) : undefined;
-    for (let attempt = 0; ; attempt++) {
+    // separate counts, so a dropped connection doesn't make a later pause longer
+    let drops = 0;
+    let pauses = 0;
+    let failures = 0;
+    for (;;) {
       if (method !== 'GET') await paceWrite();
       let res;
       try {
@@ -91,8 +95,8 @@ export class Repo {
           body: payload,
         });
       } catch {
-        if (attempt < 4) {
-          await sleep(2000 * 2 ** attempt);
+        if (drops < 7) {
+          await sleep(Math.min(30000, 2000 * 2 ** drops++)); // 2, 4, 8, 16, 30, 30, 30 s
           continue;
         }
         throw new UploadError('network');
@@ -105,16 +109,21 @@ export class Repo {
       try {
         message = (await res.clone().json()).message || '';
       } catch {}
-      const limited = res.status === 429 || (res.status === 403 && (/rate limit|abuse/i.test(message) || res.headers.get('x-ratelimit-remaining') === '0'));
-      if (limited && attempt < 10) {
-        const seconds = Math.min(3900, pauseFor(res, attempt));
+      // GitHub's ways of saying "slow down": 429, a 403 about rate limits, or a 422 on a write it calls spam.
+      const writing = method !== 'GET' && !path.startsWith('/git/refs');
+      const limited =
+        res.status === 429 ||
+        (res.status === 403 && (/rate limit|abuse/i.test(message) || res.headers.get('x-ratelimit-remaining') === '0')) ||
+        (res.status === 422 && writing && /spam|rate|limit|try again/i.test(message));
+      if (limited && pauses < 10) {
+        const seconds = Math.min(3900, pauseFor(res, pauses++));
         this.onPause?.(seconds);
         await sleep(seconds * 1000);
         this.onPause?.(0);
         continue;
       }
-      if (res.status >= 500 && attempt < 4) {
-        await sleep(3000 * 2 ** attempt);
+      if ((res.status >= 500 || res.status === 408 || (res.status === 422 && writing)) && failures < 6) {
+        await sleep(Math.min(30000, 3000 * 2 ** failures++));
         continue;
       }
       const code =
@@ -325,7 +334,8 @@ async function render(source) {
 
 const VIDEO_EXT = /\.(mov|mp4|m4v|qt)$/i;
 export const isVideo = (file) => (file.type || '').startsWith('video/') || VIDEO_EXT.test(file.name);
-const PART = (location.hostname === 'localhost' && window.__videoPartBytes) || 16 * 1024 * 1024; // GitHub refuses files over 100 MB
+// Small pieces: each is one upload, and a phone on a patchy connection finishes 4 MB far more reliably than 16.
+const PART = (location.hostname === 'localhost' && window.__videoPartBytes) || 4 * 1024 * 1024;
 const VIDEO_LONG_EDGE = 1920;
 const VIDEO_BITRATE = 4_500_000; // about 34 MB a minute at 1080p
 
@@ -477,7 +487,7 @@ async function addVideo(file, ctx) {
     if (ctx.knownSrc.has(src)) return { skip: 'duplicate' };
     const { gps, when } = await videoMeta(input);
     if (!gps) return { skip: 'noLocation' };
-    const moment = `${file.name.toLowerCase()}|${when}`;
+    const moment = `${ctx.stem(file.name)}|${when}`;
     if (when && ctx.knownMoment.has(moment)) return { skip: 'duplicate' };
     const id = randomId();
     const v = await shrinkVideo(file, mb, input, { key: ctx.key, repo: ctx.repo, id, onRatio: ctx.onRatio });
@@ -513,7 +523,8 @@ export async function addPhotos({ files, key, repo, manifest, onProgress, onSave
   const geo = await loadCities();
   const aliases = manifest?.aliases || {};
   const knownSrc = new Set((manifest?.photos || []).map((p) => p.src));
-  const knownMoment = new Set((manifest?.photos || []).filter((p) => p.t).map((p) => `${(p.name || '').toLowerCase()}|${p.t}`));
+  const stem = (name) => (name || '').toLowerCase().replace(/\.[^.]*$/, '');
+  const knownMoment = new Set((manifest?.photos || []).filter((p) => p.t).map((p) => `${stem(p.name)}|${p.t}`));
   const result = { added: [], noLocation: [], duplicate: [], unreadable: [], videoUnsupported: [] };
   let pending = [];
   let savedCount = 0;
@@ -549,7 +560,7 @@ export async function addPhotos({ files, key, repo, manifest, onProgress, onSave
     onSaved?.({ added: batch, manifest: merged });
   };
 
-  const ctx = { key, repo, geo, aliases, knownSrc, knownMoment };
+  const ctx = { key, repo, geo, aliases, knownSrc, knownMoment, stem };
   for (let i = 0; i < files.length; i++) {
     const file = files[i];
     onProgress?.({ step: 'prepare', done: i, total: files.length });
@@ -576,7 +587,7 @@ export async function addPhotos({ files, key, repo, manifest, onProgress, onSave
         result.noLocation.push(file.name);
         continue;
       }
-      const moment = `${file.name.toLowerCase()}|${when}`;
+      const moment = `${stem(file.name)}|${when}`;
       if (when && knownMoment.has(moment)) {
         result.duplicate.push(file.name);
         continue;
