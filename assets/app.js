@@ -779,12 +779,20 @@ function failureMessage(err) {
   return `GitHub had a problem saving${err?.status ? ` (error ${err.status}${why ? `: ${why}` : ''})` : ''}. Photos saved so far are safe; try the rest again in a minute.`;
 }
 
+function detailsOf(err) {
+  const lines = err?.log?.length ? err.log : err?.message ? [err.message] : [];
+  return lines.length
+    ? el('details', { class: 'adder-skipped adder-details' }, el('summary', {}, 'Details (send a screenshot of these to get help)'), el('p', {}, ...lines.flatMap((l, i) => (i ? [el('br'), l] : [l]))))
+    : null;
+}
+
 function doneView(result, err) {
   const n = result.added.length;
   const skipped = (title, names) =>
     names.length ? el('details', { class: 'adder-skipped' }, el('summary', {}, `${title} (${names.length})`), el('p', {}, names.join(', '))) : null;
   return el('div', {},
     err ? el('p', { class: 'adder-error' }, failureMessage(err)) : null,
+    err ? detailsOf(err) : null,
     n ? el('h3', { class: 'adder-result' }, `Added ${n === 1 ? '1 item' : `${n} items`}`) : el('h3', { class: 'adder-result' }, 'Nothing added'),
     n ? el('p', {}, 'They’re on your map now. Everyone else sees them in a minute or two, once GitHub updates the site.') : null,
     skipped('No location, so not added', result.noLocation),
@@ -854,7 +862,10 @@ async function addFiles(files) {
   panel.classList.remove('is-busy');
   if (failure && (failure.code === 'token' || failure.code === 'denied')) {
     adder.token = null;
-    openAdder(setupView('The saved GitHub key stopped working, maybe because it expired. Paste a new one. Photos saved so far are safe.'));
+    const view = setupView('GitHub refused the saved key, maybe because it expired. Paste a new one. Photos saved so far are safe.');
+    const details = detailsOf(failure);
+    if (details) view.append(details);
+    openAdder(view);
     return;
   }
   openAdder(doneView(result, failure));

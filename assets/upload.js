@@ -71,6 +71,23 @@ export class Repo {
     this.token = token.trim();
     this.name = name;
     this.onPause = null; // (seconds) => void, while waiting on GitHub
+    this.log = []; // GitHub's last few refusals, shown in the page when something fails
+    this.keyOk = null; // set once the key has been checked after a refusal
+  }
+
+  // After a refusal, is the key itself still good? One read tells us.
+  async checkKey() {
+    try {
+      const res = await fetch(`${API}/repos/${this.name}`, {
+        cache: 'no-store',
+        headers: { Authorization: `Bearer ${this.token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' },
+      });
+      if (res.status === 401) return 'token';
+      if (res.status === 403 || res.status === 404) return 'denied';
+      return res.ok ? 'ok' : 'unknown';
+    } catch {
+      return 'unknown';
+    }
   }
 
   async call(method, path, body, accept) {
@@ -107,8 +124,14 @@ export class Repo {
       }
       let message = '';
       try {
-        message = (await res.clone().json()).message || '';
+        const text = await res.clone().text();
+        try {
+          message = JSON.parse(text).message || '';
+        } catch {
+          message = text.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140); // not JSON: an edge or proxy page
+        }
       } catch {}
+      this.log = [...this.log, `${res.status} ${method} ${path.split('?')[0] || '/'}${payload ? ` (${(payload.length / 1e6).toFixed(1)} MB)` : ''}: ${message || 'no message'}`].slice(-6);
       // GitHub's ways of saying "slow down": 429, a 403 about rate limits, or a 422 on a write it calls spam.
       const writing = method !== 'GET' && !path.startsWith('/git/refs');
       const limited =
@@ -126,14 +149,29 @@ export class Repo {
         await sleep(Math.min(30000, 3000 * 2 ** failures++));
         continue;
       }
+      // A write refused as if the key were wrong, while the same key reads fine: not a key
+      // problem (GitHub does this under load, and with some large requests). Pause and retry.
+      if ([401, 403, 404].includes(res.status) && writing && failures < 3) {
+        const key = await this.checkKey();
+        if (key === 'ok' || key === 'unknown') {
+          this.keyOk = key === 'ok';
+          const seconds = 15 * 2 ** failures++; // 15, 30, 60 s
+          this.onPause?.(seconds);
+          await sleep(seconds * 1000);
+          this.onPause?.(0);
+          continue;
+        }
+      }
       const code =
-        res.status === 401 ? 'token'
+        this.keyOk && [401, 403, 404].includes(res.status) ? 'github' // the key works, so say what GitHub said instead
+        : res.status === 401 ? 'token'
         : res.status === 403 || res.status === 404 ? 'denied'
         : (res.status === 409 || res.status === 422) && path.startsWith('/git/refs') ? 'conflict'
         : limited ? 'busy'
         : 'github';
       const err = new UploadError(code, `GitHub ${res.status} on ${method} ${path}: ${message}`);
       err.status = res.status;
+      err.log = this.log;
       throw err;
     }
   }
@@ -334,8 +372,9 @@ async function render(source) {
 
 const VIDEO_EXT = /\.(mov|mp4|m4v|qt)$/i;
 export const isVideo = (file) => (file.type || '').startsWith('video/') || VIDEO_EXT.test(file.name);
-// Small pieces: each is one upload, and a phone on a patchy connection finishes 4 MB far more reliably than 16.
-const PART = (location.hostname === 'localhost' && window.__videoPartBytes) || 4 * 1024 * 1024;
+// Small pieces, about the size of a photo's upload: each is one request, and GitHub
+// and phones on patchy connections cope with these far better than with big ones.
+const PART = (location.hostname === 'localhost' && window.__videoPartBytes) || 1.5 * 1024 * 1024;
 const VIDEO_LONG_EDGE = 1920;
 const VIDEO_BITRATE = 4_500_000; // about 34 MB a minute at 1080p
 
@@ -419,6 +458,7 @@ async function shrinkVideo(file, mb, input, { key, repo, id, onRatio }) {
       const sha = await repo.blob(await vault.seal(key, bytes));
       parts[idx] = { path: `data/p/${id}.v${idx}`, sha };
     })();
+    inflight.catch(() => {}); // reported where it's awaited; this just keeps the console quiet
     await previous; // at most one upload runs ahead of the encoder
   };
   let buffer = new Uint8Array(PART);
